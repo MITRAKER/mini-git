@@ -80,22 +80,30 @@ func globalFiles() []string {
 	if global, ok := os.LookupEnv("GIT_CONFIG_GLOBAL"); ok {
 		return []string{global}
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		home = "" // no home folder: only $XDG_CONFIG_HOME can apply
-	}
 	var list []string
-	xdg := os.Getenv("XDG_CONFIG_HOME")
-	if xdg == "" && home != "" {
-		xdg = filepath.Join(home, ".config")
+	if xdg := XDGFile("config"); xdg != "" {
+		list = append(list, xdg)
 	}
-	if xdg != "" {
-		list = append(list, filepath.Join(xdg, "git", "config"))
-	}
-	if home != "" {
+	if home, err := os.UserHomeDir(); err == nil {
 		list = append(list, filepath.Join(home, ".gitconfig"))
 	}
 	return list
+}
+
+// XDGFile returns where Git looks for its file called name in your own
+// config folder: $XDG_CONFIG_HOME/git/name, or ~/.config/git/name when
+// XDG_CONFIG_HOME is not set (Git's xdg_config_home). It is "" when
+// neither is known. Like Git, it joins the parts as they are, so the path
+// shows up in messages the way Git shows it.
+func XDGFile(name string) string {
+	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
+		return xdg + "/git/" + name
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return home + "/.config/git/" + name
 }
 
 // Parse reads the text of one config file.
@@ -121,6 +129,128 @@ func (c *Config) Get(key string) (string, bool) {
 func (c *Config) Value(key string) string {
 	v, _ := c.Get(key) // "not set" and "set to nothing" both mean ""
 	return v
+}
+
+// Bool returns the value of a boolean key such as core.ignoreCase, or def
+// if the key is not set. It reads the value as Git does: true, yes and on
+// (in any case) are true; false, no, off and an empty value are false; so
+// is a number that is 0, and any other number is true. A key with no "="
+// at all is true. Anything else is an error, in Git's words.
+func (c *Config) Bool(key string, def bool) (bool, error) {
+	v, found := c.Get(key)
+	if !found {
+		return def, nil
+	}
+	if b, ok := parseBool(v); ok {
+		return b, nil
+	}
+	return false, fmt.Errorf("bad boolean config value '%s' for '%s'", v, key)
+}
+
+// maxBoolNumber is the largest number Git takes as a boolean: it reads it
+// into a C int.
+const maxBoolNumber = 1<<31 - 1
+
+// parseBool reads a boolean value (Git's git_parse_maybe_bool).
+func parseBool(v string) (value, ok bool) {
+	switch strings.ToLower(v) {
+	case "true", "yes", "on":
+		return true, true
+	case "false", "no", "off", "":
+		return false, true
+	}
+	n, ok := parseNumber(v, maxBoolNumber)
+	return n != 0, ok
+}
+
+// parseNumber reads a number the way Git does (git_parse_signed): spaces,
+// a sign, then digits: decimal, octal after a "0", hexadecimal after "0x".
+// One of the units k, m and g (1024, 1024² and 1024³, in either case) may
+// follow. ok is false for anything else, and for a number beyond ±limit.
+func parseNumber(v string, limit int64) (n int64, ok bool) {
+	s := strings.TrimLeft(v, " \t\n\v\f\r")
+	negative := strings.HasPrefix(s, "-")
+	if negative || strings.HasPrefix(s, "+") {
+		s = s[1:]
+	}
+	base, s := numberBase(s)
+	digits := 0
+	for ; digits < len(s); digits++ { // bounded by the length of s
+		d := digitValue(s[digits])
+		if d >= base {
+			break
+		}
+		if n > (limit-d)/base {
+			return 0, false
+		}
+		n = n*base + d
+	}
+	unit, known := unitFactor(s[digits:])
+	if digits == 0 || !known || n > limit/unit {
+		return 0, false
+	}
+	if negative {
+		n = -n
+	}
+	return n * unit, true
+}
+
+// numberBase reads the start of a number: "0x" and a hexadecimal digit
+// make it hexadecimal (and are dropped), a "0" before more digits makes it
+// octal, and anything else is decimal.
+func numberBase(s string) (int64, string) {
+	switch {
+	case len(s) > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') && digitValue(s[2]) < 16:
+		return 16, s[2:]
+	case len(s) > 1 && s[0] == '0':
+		return 8, s
+	}
+	return 10, s
+}
+
+// digitValue is the value of the digit c in any base up to 16, or 16 if c
+// is not a digit.
+func digitValue(c byte) int64 {
+	switch {
+	case c >= '0' && c <= '9':
+		return int64(c - '0')
+	case c >= 'a' && c <= 'f':
+		return int64(c-'a') + 10
+	case c >= 'A' && c <= 'F':
+		return int64(c-'A') + 10
+	}
+	return 16
+}
+
+// unitFactor is what the unit after a number multiplies it by.
+func unitFactor(unit string) (int64, bool) {
+	switch strings.ToLower(unit) {
+	case "":
+		return 1, true
+	case "k":
+		return 1 << 10, true
+	case "m":
+		return 1 << 20, true
+	case "g":
+		return 1 << 30, true
+	}
+	return 0, false
+}
+
+// Path returns the value of a key that names a file, such as
+// core.excludesFile, with a "~" at its start ("~" alone, or "~/...")
+// turned into your home folder, as Git does. found is false when the key
+// is not set.
+func (c *Config) Path(key string) (path string, found bool, err error) {
+	v, found := c.Get(key)
+	if !found || (v != "~" && !strings.HasPrefix(v, "~/")) {
+		return v, found, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", true, fmt.Errorf("failed to expand user dir in: '%s'", v)
+	}
+	return home + v[1:], true, nil
 }
 
 // normalizeKey lowercases the section and the name, but not the subsection.

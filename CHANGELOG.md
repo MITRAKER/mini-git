@@ -157,6 +157,38 @@ changes.
     drivers.
   - A wrong option of `diff` prints the usage and exits with status 129, as
     in git.
+- **Ignoring files**
+  - `.gitignore` files in every folder, `.git/info/exclude` and your own
+    ignore file (`core.excludesFile`, or `~/.config/git/ignore`) are read
+    with git's rules: the deepest `.gitignore` first and the last matching
+    line in it, `!` to take a match back, a `/` at the start, in the middle
+    or at the end, `**`, escapes, spaces at the end, Windows line ends, and
+    `core.ignoreCase`. An ignored folder hides everything in it, so a `!`
+    cannot take back a file inside it, as in git. An ignore file that
+    cannot be read, or that is a symbolic link, is skipped with git's
+    warning.
+  - Wildcards are matched by a port of git's wildmatch, without recursion,
+    which gives git's answers, quirks included. A pattern that needs more
+    than 4,194,304 steps is an error instead of a hang.
+  - `status` no longer lists ignored files as untracked. `-u` and
+    `--untracked-files` take `no`, `normal` and `all`, and `--ignored`
+    takes `traditional`, `matching` and `no` and lists the ignored files
+    after `!!`, or under "Ignored files:". The search for untracked files
+    is a port of git's, so a folder is shown as `folder/` exactly when git
+    shows it that way, a folder with a repository of its own is listed as
+    one path, and a folder that cannot be read gets git's warning.
+  - `add` passes over the ignored files in the folders it adds, and refuses
+    ignored paths that are named, with git's message and hint
+    (`advice.addIgnoredFile`) and exit status 1, after adding the rest.
+    `-f` (`--force`) adds them. A folder with a repository of its own in it
+    is refused.
+  - `check-ignore` tells whether paths are ignored, with `-v` (which
+    pattern decides), `-n`, `-q`, `--no-index`, `--stdin` and `-z`, git's
+    output formats and git's exit statuses: 0, 1, and 128 for errors.
+  - Yes/no settings are read as git reads them (`true`, `yes`, `on`, a
+    number...), and a wrong value stops with git's `bad boolean config
+    value`. `core.attributesFile` and `core.excludesFile` expand `~/`, and
+    an empty value means no file, as in git.
 - **Robustness**
   - Every file mgit reads, and standard input, has a size limit, and an
     object's header is checked before memory is allocated for it. A corrupt

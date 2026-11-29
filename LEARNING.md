@@ -22,6 +22,7 @@ Contents
 - [Lesson 4: Professional engineering (CI/CD, linters, NASA/JPL rules)](#lesson-4-professional-engineering)
 - [Lesson 5: Branches and checkout (`branch`, `checkout`)](#lesson-5-branches-and-checkout)
 - [Lesson 6: Seeing changes (`diff`)](#lesson-6-seeing-changes)
+- [Lesson 7: Ignoring files (`.gitignore`, `check-ignore`)](#lesson-7-ignoring-files)
 - [How the code is tested](#how-the-code-is-tested)
 
 ---
@@ -1052,8 +1053,9 @@ found three older problems:
 **And one in Go itself.** On the very first CI run of this work, the
 govulncheck job failed. Go's vulnerability database lists GO-2026-4602, a
 bug in the `os` package of Go 1.26.0 ("FileInfo can escape from a Root"), and
-govulncheck showed the path by which mgit reaches it: `repo.ListFiles` calls
-`os.ReadDir`, one of the affected functions. mgit does not use `os.Root`, so
+govulncheck showed the path by which mgit reaches it: `repo.ListFiles` (since
+replaced by `untracked.List`, lesson 7) calls `os.ReadDir`, one of the
+affected functions. mgit does not use `os.Root`, so
 the hole was probably not exploitable through mgit, but the safe fix costs
 one line. `go.mod` now names the Go release to build with:
 
@@ -2244,6 +2246,507 @@ mgit diff -- '*.c'                   # a pattern: refused, for now
 
 ---
 
+## Lesson 7: Ignoring files
+
+Every project makes files that should never be committed: compiled
+programs, logs, editor backups, downloaded packages. Step 6a teaches mgit
+Git's answer to them, the **ignore files**: lists of patterns such as `*.o`
+or `build/` that name the files Git should pretend not to see.
+
+Ignoring a file changes three commands:
+
+| Command | What changes |
+|---------|--------------|
+| `mgit status` | ignored files are no longer listed as untracked; `--ignored` lists them, and `-u` chooses how untracked files are listed |
+| `mgit add` | `add .` passes over ignored files, and naming one (`add a.o`) is refused unless you force it with `-f` |
+| `mgit check-ignore` (new) | tells whether a path is ignored and, with `-v`, which line of which file decides |
+
+One rule comes before all the others: **a tracked file is never ignored**.
+The patterns are only about the files that Git does not know yet. If you
+have committed `debug.log` and then add `*.log` to `.gitignore`, Git keeps
+tracking `debug.log` and keeps showing its changes. To stop tracking it,
+you take it out of the index (`git rm --cached debug.log`).
+
+| Code | What it does |
+|------|--------------|
+| `internal/wildmatch` | matches a path against a pattern with wildcards, the way Git's `wildmatch.c` does |
+| `internal/ignore` | reads the ignore files, and tells for one path which pattern decides |
+| `internal/untracked` | walks the working tree for the files the index does not track, the way Git's `dir.c` does |
+| `internal/config` | reads yes/no settings and file names the way Git does (`core.ignoreCase`, `core.excludesFile`) |
+| `cmd/mgit/status.go`, `stage.go`, `checkignore.go` | the three commands |
+
+### 7.1 Where the rules come from
+
+Git reads patterns from three kinds of files:
+
+1. **`.gitignore` in any folder** of the working tree. Its patterns are
+   about the paths inside that folder. It is an ordinary file, so you
+   commit it, and everyone who clones the project gets the same rules.
+2. **`.git/info/exclude`**: the same kind of file, but inside `.git`, so it
+   is never committed. It holds your own rules for this one repository.
+3. **Your own ignore file** for all your repositories: the file that
+   `core.excludesFile` names, or `~/.config/git/ignore` when that is not
+   set. Your editor's backup files belong there, rather than in the
+   `.gitignore` of every project you touch.
+
+When several patterns match a path, Git looks in the `.gitignore` files
+first, **from the deepest folder up**, then in `.git/info/exclude`, then in
+your own file. The first file with a matching pattern decides, and in that
+file, **the last matching line** decides. So a rule close to the file beats
+a rule far away, and a later line beats an earlier one:
+
+```
+$ cat .gitignore          $ cat docs/.gitignore     $ cat .git/info/exclude
+*.log                     !keep.log                 notes.txt
+                                                    *.log
+$ mgit check-ignore -v -n a.log docs/keep.log docs/other.log notes.txt new.c
+.gitignore:1:*.log	a.log
+docs/.gitignore:1:!keep.log	docs/keep.log
+.gitignore:1:*.log	docs/other.log
+.git/info/exclude:1:notes.txt	notes.txt
+::	new.c
+```
+
+`-v` shows the file, the line and the pattern that decided (7.8).
+`docs/keep.log` was decided by a pattern that starts with `!`, so it is
+*not* ignored. `a.log` matches a line in two files, and `.gitignore` wins
+because Git looks at it first.
+
+Two of these come from the config, and mgit now reads such settings the
+way Git does (`Config.Bool` and `Config.Path`). `core.ignoreCase` is a
+yes/no setting: `true`, `yes`, `on` and any number but 0 mean yes, `false`,
+`no`, `off`, `0` and an empty value mean no, and anything else stops the
+command with `bad boolean config value`. `core.excludesFile` names a file,
+and a `~/` at its start means your home folder.
+
+### 7.2 Reading a pattern
+
+Each line of an ignore file holds one pattern (Git's
+`add_patterns_from_buffer` and `parse_path_pattern`, in
+`internal/ignore/ignore.go`):
+
+| Line | Means |
+|------|-------|
+| blank, or `# a note` | nothing (write `\#` for a pattern that starts with `#`) |
+| `*.o` | no `/`: matches the **last part** of a path, in any folder below: `a.o`, `src/lib/b.o` |
+| `!keep.o` | `!` takes a match back: `keep.o` is not ignored after all (`\!` for a name that starts with `!`) |
+| `build/` | a `/` at the end: matches **folders only**, so a file called `build` stays visible |
+| `/todo.txt` | a `/` at the start ties the pattern to the folder of its file: only the `todo.txt` there |
+| `doc/*.html` | so does a `/` in the middle, and the pattern then matches the **whole path** from that folder: `doc/index.html`, but neither `doc/api/x.html` nor `x/doc/a.html` |
+| `**/cache`, `logs/**`, `a/**/b` | `**` stands for any number of folders (7.3) |
+
+Real files depend on a few more details. Spaces at the end of a line are
+dropped, unless a `\` escapes one. A `\r` at the end goes (a file saved on
+Windows), and so does the byte order mark that some editors write at the
+start of a file.
+
+A pattern for folders only raises a question: is `build` a folder? Git
+looks at the disk only when such a pattern needs to know, and so does
+mgit: `Rules.Match` takes a `Kind`, which is `File`, `Folder`, or `Unknown`
+for "look at the working tree".
+
+### 7.3 Wildcards, and a recursion turned into a loop
+
+The wildcards are the shell's, plus one:
+
+| Wildcard | Matches |
+|----------|---------|
+| `?` | any one character but `/` |
+| `*` | any run of characters but `/`, even none |
+| `[a-z]`, `[!a-z]`, `[[:digit:]]` | one character in a set, or one not in it |
+| `**` | between slashes or at an end (`**/x`, `x/**`, `a/**/b`): any number of folders, even none; anywhere else, the same as `*` |
+| `\*` | the character after the `\`, here a star |
+
+Git's matcher, `dowild` in `wildmatch.c`, is short and recursive: at a
+star, it calls itself to match the rest of the pattern from each position
+of the text in turn, until one call succeeds. The coding standard forbids
+recursion (rule 1): its depth depends on the input, and a deep one
+overflows the stack. So `internal/wildmatch` keeps those calls on a stack
+of its own:
+
+- `scan` matches the pattern against the text one character at a time,
+  like the loop of `dowild`, until it has an answer or meets a star.
+- At a star, it pushes a **frame**: where the pattern goes on after the
+  star, and which position of the text the star is trying. A push is a
+  call.
+- Each answer goes back to the innermost frame (`resume`). The frame tries
+  its next position, or pops itself and hands an answer to the frame below
+  it, as a call returns to its caller.
+
+If you did exercise 8 of lesson 6, compare your matcher with this one.
+
+The answers are Git's four, and two of them are there to save time:
+
+| Answer | Means |
+|--------|-------|
+| `matched` | the rest matches, so the whole pattern does |
+| `noMatch` | not from here: the star can try its next position |
+| `abortAll` | the text ran out: no star can help, since a later start leaves even less text |
+| `abortToDoubleStar` | a single `*` met a `/` that it cannot cross: only a `**` further back can help |
+
+Without the aborts, `*a*a*a*b` against a long run of `a`s would try every
+way of cutting the text into four. With them, the innermost star finds no
+`b`, and that ends everything at once. Most real patterns take a few
+hundred steps.
+
+Not all of them. Each `**/` first tries to stand for no folder at all
+(that is how `a/**/b` matches `a/b`), and when the rest fails, it tries
+one folder, then two, and so on. The first try and the others each match
+the whole rest of the pattern again, so each `**/` in a row nearly doubles
+the work:
+
+| `**/` in a row, then `x` | steps against `a/a/a/a/a/a/a/a/a/a/b` |
+|-----|-----|
+| 1 | 23 |
+| 8 | 2,429 |
+| 14 | 106,311 |
+
+Eighty of them, a line of 241 characters, would keep Git busy for
+thousands of years. mgit counts its steps and gives up with an error after
+4,194,304 (rule 2), which no real pattern comes near.
+
+One more thing Git does, and mgit copies. For a pattern with a `/`, Git
+compares the plain characters at its start itself, and gives only the
+rest to `dowild`. That is not always the same as matching the whole
+pattern: `a**/b` matches `ab`, because what is left, `**/b`, may stand for
+no folder. A quirk, but mgit's promise is Git's answers, quirks included.
+
+### 7.4 An ignored folder hides everything in it
+
+Git never looks inside an ignored folder. That saves a lot of time (a
+`node_modules/` folder can hold a hundred thousand files), and it has a
+consequence that surprises everyone once:
+
+```
+$ cat .gitignore
+logs/
+!logs/today.log
+$ mgit check-ignore -v logs/today.log
+.gitignore:1:logs/	logs/today.log
+```
+
+The `!` line never gets a say. `logs/` is ignored, so Git never looks at
+what is inside it, and `today.log` stays ignored with it. For the same
+reason, a `.gitignore` file inside an ignored folder is never read. The
+fix is to ignore what is *in* the folder, not the folder itself:
+
+```
+$ cat .gitignore
+logs/*
+!logs/today.log
+$ mgit check-ignore -v -n logs/today.log logs/old.log
+.gitignore:2:!logs/today.log	logs/today.log
+.gitignore:1:logs/*	logs/old.log
+```
+
+`Rules.Match` follows Git's order (`last_matching_pattern`). It first
+takes the folders above the path, from the top: for `logs/sub/a.log`,
+`logs`, then `logs/sub`. The first one that is ignored decides for the path
+too. Only when none is does it look for the patterns that match the path
+itself (7.1). It remembers its answer for each folder, because a walk over
+the working tree asks about every file inside it.
+
+### 7.5 What `status` lists
+
+Here is a project whose `.gitignore` holds `*.o` and `build/`, with only
+`main.c` tracked:
+
+```
+.gitignore   main.c (tracked)   new.c   a.o
+build/bin    build/sub/deep
+docs/readme.md   docs/tmp.o
+onlyig/y.o
+```
+
+`-u` (`--untracked-files`) says how to list the untracked files, and
+`--ignored` whether and how to list the ignored ones. Git and mgit print
+the same:
+
+| `mgit status --short` ... | Untracked (`??`) | Ignored (`!!`) |
+|-----|-----|-----|
+| (nothing), or `-unormal` | `.gitignore docs/ new.c` | |
+| `-uall` | `.gitignore docs/readme.md new.c` | |
+| `-uno` | | |
+| `--ignored` | `.gitignore docs/ new.c` | `a.o build/ docs/tmp.o onlyig/` |
+| `--ignored -uall` | `.gitignore docs/readme.md new.c` | `a.o build/bin build/sub/deep docs/tmp.o onlyig/y.o` |
+| `--ignored=matching` | `.gitignore docs/ new.c` | `a.o build/ docs/tmp.o onlyig/y.o` |
+
+Row by row:
+
+- **normal**, the default, shows a folder that holds no tracked file once,
+  as `docs/`, instead of each file in it. A folder with nothing to show is
+  left out: Git does not track folders, so an empty one is invisible.
+- **all** lists every untracked file.
+- **no** lists none. It is the fastest: Git does not even read the ignore
+  files then.
+- **`--ignored`** (the mode called `traditional`) shows a folder whose
+  files are all ignored as one path: `onlyig/` holds only `y.o`.
+- **`--ignored=matching`** lists exactly what the patterns match. `build/`
+  matched the pattern `build/`, but no pattern matches the folder `onlyig`,
+  only the file `onlyig/y.o`. In this mode an ignored folder is never
+  looked into, so `-uall` changes nothing.
+
+`--ignored=no` is the default, and `--ignored=matching` with `-uno` is an
+error, as in Git. In the long format, the ignored files get a section of
+their own, `Ignored files:`, after the untracked ones.
+
+### 7.6 Walking the working tree, without recursion
+
+To find all this, Git walks the working tree (`read_directory`, in
+`dir.c`) and gives each path one of four answers, in this order:
+
+| Answer | For |
+|--------|-----|
+| `none` | nothing to say: a tracked file, a `.git` folder, a FIFO or a device |
+| `recurse` | a folder with tracked files in it: look inside, path by path |
+| `excluded` | ignored |
+| `untracked` | untracked |
+
+A folder that holds no tracked file gets one answer for all it holds:
+**the largest answer** inside it. It is `untracked` if any file in it is
+untracked, else `excluded` if any is ignored, else `none`: `docs/` is
+untracked, `onlyig/` ignored, and an empty folder has nothing to say.
+Because the answers are in this order, that is just a `max`.
+
+Git's walk calls itself for each folder. mgit's (`internal/untracked`)
+keeps a stack of the folders it is reading, as `wildmatch` does for its
+stars (7.3): when a folder is done, its answer goes to the folder around
+it, as a call returns. A few details make the walk fast, or exactly Git's:
+
+- **Stop early.** For a folder that will be listed as `docs/`, the walk
+  needs the folder's answer, not its files, so it stops reading at the
+  first untracked file. With `--ignored`, it reads on, to list the ignored
+  files.
+- **Take back.** In `--ignored` mode, the walk lists the ignored files of
+  a folder as it goes. When the whole folder turns out to be ignored, it
+  cuts them off the list again and puts `folder/` in their place. It only
+  needs to remember how long the lists were when the folder started.
+- **Another repository.** A folder with a `.git` in it holds a project of
+  its own. Git reports it as one path, `nested/`, and never looks inside,
+  even with `-uall`.
+- **An ignored folder** is not walked at all without `--ignored`, even
+  when it holds tracked files: their changes come from comparing the index
+  with the disk (lesson 2), not from the walk.
+
+A folder that cannot be read gets a warning, `could not open directory`,
+and counts as empty, as in Git. And one walk reads at most 1,048,576
+folders (rule 2).
+
+### 7.7 What `add` does with ignored files
+
+`add .` and `add docs` pass over the ignored files without a word: you
+asked for a folder, and its ignored files are not part of what you meant.
+Naming an ignored file is another matter. Git refuses it and says why, but
+still does the rest of the work:
+
+```
+$ mgit add a.o new.c
+The following paths are ignored by one of your .gitignore files:
+a.o
+hint: Use -f if you really want to add them.
+hint: Turn this message off by running
+hint: "git config advice.addIgnoredFile false"
+$ echo $?
+1
+$ mgit status --short
+A  new.c
+?? .gitignore
+?? docs/
+```
+
+`new.c` was added and the index written, but the exit status says that
+something was refused. A file inside an ignored folder is reported by the
+folder's name: `mgit add build/bin` names `build`. `-f` (`--force`) adds
+whatever you name, ignored or not.
+
+One case looks like a contradiction. Say `dist/` is ignored, but
+`dist/app.js` was added with `-f` long ago and has changed since. `mgit
+add dist/app.js` stages the change, since a tracked file is never ignored,
+*and* prints the message about `dist`, with status 1. That is what Git
+does: it updates the tracked files without asking the rules, and checks
+what you named against the rules on its own. mgit copies both halves.
+
+### 7.8 `check-ignore`: asking why
+
+When a file does not show up in `status`, `check-ignore` tells you why.
+mgit's version takes Git's options:
+
+| Option | Does |
+|--------|------|
+| (none) | prints each given path that is ignored |
+| `-v` | prints the pattern that decides: `source:line:pattern<TAB>path` |
+| `-n` (with `-v`) | also prints the paths no pattern matches, as `::<TAB>path` |
+| `-q` | prints nothing: the exit status answers (for one path only) |
+| `--no-index` | looks at tracked paths too |
+| `--stdin`, `-z` | reads the paths from standard input, one per line, or ending in NUL bytes with `-z` (which also makes the output NUL-separated) |
+
+The exit status is an answer too: 0 if a path matched, 1 if none did. An
+error must look different, so `check-ignore` ends errors with Git's 128
+instead of mgit's usual 1 (`fatalError`, in `main.go`).
+
+`-v` also prints a pattern that starts with `!`, since that pattern
+decided, although the path is then not ignored. Without `-v`, such a path
+is not printed.
+
+A tracked path is not even looked at: `mgit check-ignore main.o` prints
+nothing when `main.o` is tracked, whatever the rules say. `--no-index`
+asks what the rules would say if it were not.
+
+`--stdin` is made for other programs. An editor can start one
+`check-ignore --stdin -v -n` and send it a path each time it wants to
+know; with `-v -n`, every path gets a line. So `check-ignore` writes each
+answer out at once, instead of keeping it in a buffer until the buffer is
+full: the program on the other end waits for each answer before it sends
+the next path, and with answers stuck in a buffer, both would wait
+forever.
+
+### 7.9 Where mgit differs from Git, on purpose
+
+- **A repository inside yours.** `mgit add` refuses a folder that holds a
+  repository of its own. Git adds it as a link to that repository, a
+  commit hash in the index (a *gitlink*, as in lesson 6.6), and warns
+  about it. `status` lists the folder as Git does.
+- **What counts as a repository.** For mgit, any folder with a `.git` in
+  it. Git checks that the `.git` holds a repository, so for Git an empty
+  `.git` folder does not count.
+- **Patterns made to be slow** stop with an error after 4,194,304 steps
+  (7.3). Git keeps going.
+- **Messages from the system** are Go's, in small letters:
+  `could not open directory 'x/': permission denied`, where Git writes
+  `Permission denied`.
+- **Options.** `status` does not take short options run together (Git
+  reads `-su` as `-s -u`), and does not read `status.showUntrackedFiles`.
+  `check-ignore` takes only the pathspec magic that Git allows there, `:/`
+  and `:(top)`, and words its refusal of the rest in its own way.
+- **Not there yet:** `git clean`, `ls-files --others` and `--ignored`,
+  `add -n`, and Git's *untracked cache* (`core.untrackedCache`), which
+  remembers what each folder held to make `status` faster.
+
+### 7.10 How it was tested
+
+As in the earlier steps, the answer key is Git itself:
+
+1. **Unit tests.** `internal/wildmatch` has its own table of about 150
+   cases, each answer checked against Git, and a fuzzer (`FuzzMatch`): a
+   pattern with no wildcard matches only its own text, and any text
+   matches itself with every character escaped. Git's own test table could
+   not be copied: its license (the GPL) is not mgit's (MIT).
+   `internal/ignore` checks the order of the files, unreadable files, where
+   your own file is, and a `.gitignore` read from the index in a sparse
+   checkout. `internal/untracked` walks a tree with every case of 7.6 (a
+   nested repository, an ignored one, a submodule, a FIFO, empty folders,
+   a tracked file replaced by a folder) in every mode, and compares with
+   lists recorded from Git.
+2. **Random repositories against Git** (`TestCheckIgnoreMatchesGit`, in
+   `e2e/ignore_test.go`). 80 repositories, each with random patterns built
+   from pieces (`*`, `**`, `?`, sets, `!`, `/`, escapes, spaces at the end)
+   in up to three `.gitignore` files, sometimes in `.git/info/exclude` or
+   `core.excludesFile` too, sometimes with `core.ignoreCase`, and a random
+   tree with some files added with `-f`. Each is asked about existing and
+   made-up paths, with `check-ignore -v -n`, with `--no-index`, and with no
+   option, and mgit must print the same bytes and exit with the same status
+   as Git.
+3. **Every mode, in twins.** `TestStatusIgnoredMatchesGit` runs all thirty
+   combinations of six `-u` and five `--ignored` spellings, in the short
+   and the long format. `TestAddIgnoredMatchesGit` runs 21 `add` commands
+   in twin copies (lesson 5.7) and compares the output, the exit status and
+   the repository left behind. `TestCheckIgnoreOptionsMatchGit` tries 32
+   calls of `check-ignore`, mistakes included.
+
+### Try it
+
+```sh
+mkdir ignore-demo && cd ignore-demo && mgit init
+git config user.name "Your Name" && git config user.email "you@example.com"
+mkdir -p build/sub docs logs
+touch main.c main.o build/app build/sub/deep docs/guide.md docs/draft.o
+touch logs/today.log logs/old.log
+printf '*.o\nbuild/\nlogs/\n!logs/today.log\n' > .gitignore
+
+mgit status --short                     # no main.o, no build/, no logs/
+mgit status --short --ignored           # now they show, after !!
+mgit status --short --ignored -uall     # every ignored file, one by one
+mgit status --short --ignored=matching  # just what the patterns match
+mgit status --ignored                   # the long format: "Ignored files:"
+
+# Which rule hides it?
+mgit check-ignore -v build/sub/deep logs/today.log docs/draft.o
+mgit check-ignore -v -n docs/guide.md; echo $?   # "::", and 1
+
+# logs/ hides today.log, whatever "!" says (7.4). Fix it:
+printf '*.o\nbuild/\nlogs/*\n!logs/today.log\n' > .gitignore
+mgit check-ignore -v -n logs/today.log logs/old.log
+mgit status --short
+
+# add passes over ignored files, refuses them by name, and -f forces
+mgit add .gitignore main.c docs logs && mgit ls-files
+mgit add main.o; echo $?                # the message, and 1
+mgit add -f main.o && mgit ls-files
+
+# A tracked file is never ignored
+mgit commit -m "First"
+echo changed > main.o
+mgit status --short                     # " M main.o", although *.o is ignored
+mgit check-ignore main.o; echo $?       # 1: tracked paths are not looked at
+mgit check-ignore -v --no-index main.o  # unless you ask
+
+# The same answers as git
+cmp <(mgit status --short --ignored) <(git status --short --ignored) && echo same
+
+# A pattern made to be slow (7.3)
+p=x; for i in $(seq 24); do p="**/$p"; done
+mkdir -p .git/info && echo "$p" > .git/info/exclude
+time git check-ignore a/a/a/a/a/a/a/a/a/a/b    # a moment; try 30
+mgit check-ignore a/a/a/a/a/a/a/a/a/a/b; echo $?  # too many steps: 128
+rm .git/info/exclude
+```
+
+### Exercises
+
+1. **Predict, then check.** For each line of the table in 7.2, write three
+   paths it matches and three it does not. Then check them all with
+   `mgit check-ignore -v -n`. Which answers surprised you?
+2. **Rescue one file.** With `build/**` and then `!build/keep.txt`, is
+   `build/keep.txt` ignored? And `build/sub/keep.txt`, with
+   `!build/sub/keep.txt`? Explain both answers with 7.4, then write a
+   `.gitignore` that ignores everything in `build/` except
+   `build/sub/keep.txt`.
+3. **`mgit clean`.** Write `clean -n` (list what would be deleted), `-f`
+   (delete it), `-d` (whole folders too), `-x` (ignored files too) and
+   `-X` (only ignored files), with `untracked.List`. Compare with
+   `git clean -n -d -x`. Why does Git refuse to clean without `-f`
+   unless you tell it otherwise (`clean.requireForce`)?
+4. **`ls-files --others`.** Add `--others`, `--ignored`,
+   `--exclude-standard` and `--directory` to `mgit ls-files`. Which
+   `untracked.Options` does each one become?
+5. **`status.showUntrackedFiles`.** Make `mgit status` take this setting as
+   the default for `-u`. What should happen when it holds a word that is
+   not a mode? Find out what Git does.
+6. **Break it on purpose.** In `Rules.Match` (`internal/ignore/rules.go`),
+   skip the loop over the folders above the path, so that only the path
+   itself is matched. Which tests fail, in `internal/ignore` and in `e2e`?
+   Which rule of 7.4 did you break?
+7. **Count the steps.** Write a test that prints how many steps `match`
+   takes for `**/` repeated k times and then `x`, for k from 1 to 16.
+   How fast does it grow? Find the line in `resume` where a `**/` starts
+   its second round of tries.
+8. **Ignore case.** Set `core.ignoreCase` to true and try `*.O` against
+   `x.o`. Which comparisons in `internal/ignore` and `internal/wildmatch`
+   fold the case, and which do not (try `\O`)? Then think of a disk that
+   ignores case, as macOS and Windows do by default: what goes wrong if Git
+   does not know?
+9. **The untracked cache.** On a big project, most of `status`'s time goes
+   to reading folders. Git's untracked cache remembers, for each folder,
+   when it last changed and what the walk found there. Read its part of
+   Git's description of the index (`git help gitformat-index`, "Untracked
+   cache") and explain which changes it notices and which ones it cannot.
+10. **Your own ignore file.** Point `core.excludesFile` at a file in your
+    home folder and put your editor's files there. Check with
+    `mgit check-ignore -v` that the source is now that file. Why is that
+    better than adding them to every project's `.gitignore`?
+
+---
+
 ## How the code is tested
 
 There are three kinds of tests (`go test ./...`, or `make test`):
@@ -2264,7 +2767,9 @@ There are three kinds of tests (`go test ./...`, or `make test`):
   in the other, and both must end up identical
   ([lesson 5.7](#57-testing-against-git-twice)). The diff engine is also
   compared with `git diff --no-index` on thousands of random pairs of texts
-  ([lesson 6.9](#69-how-it-was-tested-and-a-bug-a-fuzzer-found)).
+  ([lesson 6.9](#69-how-it-was-tested-and-a-bug-a-fuzzer-found)), and the
+  ignore rules with `git check-ignore` in random repositories full of
+  random `.gitignore` files ([lesson 7.10](#710-how-it-was-tested)).
 - **Fuzz tests** check properties that hold for any input: for example,
   that the hunks of a diff, applied like a patch, turn the old text into
   the new one. `go test` runs them on the inputs saved in `testdata`, and
@@ -2284,4 +2789,4 @@ runs the same checks on your machine.
 
 ---
 
-*Next: step 6, the stretch goals: `merge`, `.gitignore` and tags.*
+*Next: step 6b, tags (`tag`, and `tag -l` with the patterns of lesson 7), then step 6c, `merge`.*

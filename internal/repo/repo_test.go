@@ -90,38 +90,6 @@ func TestRelPath(t *testing.T) {
 	}
 }
 
-func TestListFiles(t *testing.T) {
-	r := newTestRepo(t)
-	write(t, r.AbsPath("b.txt"), "b")
-	write(t, r.AbsPath("dir/a.txt"), "a")
-	write(t, r.AbsPath("dir/sub/c.txt"), "c")
-	if err := os.Mkdir(r.AbsPath("empty"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink("dir", r.AbsPath("link")); err != nil {
-		t.Fatal(err)
-	}
-	files, err := r.ListFiles("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Sorted, no .git folders, and the link to a folder is listed, not followed.
-	want := "b.txt dir/a.txt dir/sub/c.txt link"
-	if got := strings.Join(files, " "); got != want {
-		t.Errorf("ListFiles = %q, want %q", got, want)
-	}
-	if files, err = r.ListFiles("dir/sub"); err != nil || strings.Join(files, " ") != "dir/sub/c.txt" {
-		t.Errorf("ListFiles(dir/sub) = %q, %v", files, err)
-	}
-	// A folder with a .git of its own is another repository: refused.
-	write(t, r.AbsPath("dir/sub/.git/config"), "a nested repository's files")
-	for _, from := range []string{"", "dir", "dir/sub"} {
-		if files, err := r.ListFiles(from); !errors.Is(err, ErrNestedRepo) {
-			t.Errorf("ListFiles(%q) = %q, %v; want ErrNestedRepo", from, files, err)
-		}
-	}
-}
-
 func TestFolderAt(t *testing.T) {
 	r := newTestRepo(t)
 	write(t, r.AbsPath("file"), "x")

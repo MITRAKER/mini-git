@@ -32,12 +32,14 @@ Building blocks ("plumbing"):
   rev-parse    turn a name like HEAD~1 or main into a hash
   write-tree   store the index as tree objects
   commit-tree  create a commit object from a tree
+  check-ignore tell which ignore rule, if any, hides a path
 `
 
 // Exit statuses, the same as Git's.
 const (
 	exitOK    = 0
 	exitFail  = 1
+	exitFatal = 128 // an error, for the commands whose status 1 is an answer (see fatalError)
 	exitUsage = 129 // wrong arguments, or -h
 )
 
@@ -111,6 +113,8 @@ func dispatchPlumbing(name string, args []string, out *output) (known bool, err 
 		return true, runWriteTree(args, out)
 	case "commit-tree":
 		return true, runCommitTree(args, out)
+	case "check-ignore":
+		return true, runCheckIgnore(args, out)
 	}
 	return false, nil
 }
@@ -120,6 +124,15 @@ func dispatchPlumbing(name string, args []string, out *output) (known bool, err 
 type exitError int
 
 func (e exitError) Error() string { return fmt.Sprintf("exit status %d", int(e)) }
+
+// fatalError is an error that ends a command with Git's status for fatal
+// errors, 128, instead of mgit's usual 1. A command whose status 1 is an
+// answer uses it, so that a script can tell an error from the answer:
+// `mgit check-ignore` exits with 1 when no path is ignored.
+type fatalError struct{ err error }
+
+func (e fatalError) Error() string { return e.err.Error() }
+func (e fatalError) Unwrap() error { return e.err }
 
 // usageError means the command was called the wrong way. Its text shows the
 // right way.
@@ -131,6 +144,7 @@ func (e usageError) Error() string { return "usage: " + string(e) }
 func exitStatus(name string, err error) int {
 	var code exitError
 	var usage usageError
+	var fatal fatalError
 	switch {
 	case err == nil:
 		return exitOK
@@ -145,6 +159,9 @@ func exitStatus(name string, err error) int {
 		}
 		fmt.Fprintln(os.Stderr, msg)
 		return exitUsage
+	case errors.As(err, &fatal):
+		fmt.Fprintf(os.Stderr, "mgit %s: %v\n", name, err)
+		return exitFatal
 	}
 	fmt.Fprintf(os.Stderr, "mgit %s: %v\n", name, err)
 	return exitFail
