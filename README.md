@@ -9,8 +9,8 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 A small version of Git written from scratch in Go, to learn how Git works
-inside: content-addressable storage, the index, trees, commits, refs and
-diffs.
+inside: content-addressable storage, the index, trees, commits, refs,
+diffs and ignore rules.
 
 mgit reads and writes **the same on-disk format as Git**, so the real `git`
 can read a repository made by mgit, and mgit can read one made by Git. The test
@@ -29,7 +29,9 @@ suite uses that to check every result against Git itself.
 | Engineering | CI/CD, linters, security scanning, NASA/JPL coding rules | done |
 | 4. Branches | `branch`, `checkout` | done |
 | 5. Diff | `diff` | done |
-| 6. Stretch | `merge`, `.gitignore`, tags | next |
+| 6a. Ignoring files | `.gitignore`, `status --ignored`, `add -f`, `check-ignore` | done |
+| 6b. Tags | `tag` | next |
+| 6c. Merge | `merge` | planned |
 
 ## Quick start
 
@@ -48,30 +50,36 @@ echo "hello again" >> hello.txt
 ../mgit diff                         # what changed, as git diff shows it
 ../mgit checkout -b topic            # a new branch, and switch to it
 ../mgit branch
+echo "*.log" > .gitignore && touch debug.log
+../mgit status --short --ignored     # debug.log is listed as ignored
+../mgit check-ignore -v debug.log    # and here is the rule that hides it
 git log               # real Git understands the repository too
 ```
 
 ## Layout
 
 ```
-cmd/mgit/          command-line entry point, one file per group of commands
-internal/object/   objects: hashing, zlib storage, trees, commits, pack indexes
-internal/repo/     finding/creating repositories, HEAD, refs and packed-refs
-internal/index/    the staging area in Git's binary index format
-internal/status/   comparing HEAD, the index and the working tree
-internal/history/  index -> trees -> commits, identity, walking history
-internal/revision/ names like HEAD~2, main, v1.0^{} and HEAD:path
-internal/checkout/ switching the files and the index from one commit to another
-internal/diff/     comparing two texts line by line, as Git's xdiff does
-internal/patch/    finding the files that differ, and printing them as patches
-internal/attr/     reading .gitattributes, to refuse what mgit cannot follow yet
-internal/config/   reading .gitconfig files
-internal/lockfile/ safe file updates with <file>.lock
-internal/bounded/  reading files and input with a size limit
-e2e/               end-to-end tests that compare mgit with real git
-docs/              the coding standard (NASA/JPL "Power of Ten", in Go)
-.github/           CI/CD workflows, Dependabot, issue and pull request templates
-Makefile           build, test, lint, coverage and release tasks (make help)
+cmd/mgit/           command-line entry point, one file per group of commands
+internal/object/    objects: hashing, zlib storage, trees, commits, pack indexes
+internal/repo/      finding/creating repositories, HEAD, refs and packed-refs
+internal/index/     the staging area in Git's binary index format
+internal/status/    comparing HEAD, the index and the working tree
+internal/untracked/ finding untracked and ignored files, as Git's folder walk does
+internal/ignore/    reading .gitignore files and deciding which pattern applies
+internal/wildmatch/ matching paths against wildcards, as Git's wildmatch does
+internal/history/   index -> trees -> commits, identity, walking history
+internal/revision/  names like HEAD~2, main, v1.0^{} and HEAD:path
+internal/checkout/  switching the files and the index from one commit to another
+internal/diff/      comparing two texts line by line, as Git's xdiff does
+internal/patch/     finding the files that differ, and printing them as patches
+internal/attr/      reading .gitattributes, to refuse what mgit cannot follow yet
+internal/config/    reading .gitconfig files
+internal/lockfile/  safe file updates with <file>.lock
+internal/bounded/   reading files and input with a size limit
+e2e/                end-to-end tests that compare mgit with real git
+docs/               the coding standard (NASA/JPL "Power of Ten", in Go)
+.github/            CI/CD workflows, Dependabot, issue and pull request templates
+Makefile            build, test, lint, coverage and release tasks (make help)
 ```
 
 ## Engineering

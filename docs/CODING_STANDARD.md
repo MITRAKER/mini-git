@@ -53,8 +53,10 @@ for visited := 0; len(f.stack) > 0; visited++ {
 }
 ```
 
-The same pattern is used by `repo.ListFiles`, `history.WriteTree`, the
-untracked-file search in `internal/status` and the history walk in
+The same pattern is used by `history.WriteTree`, the search for untracked
+files in `untracked.List` (a stack of the folders being read), the wildcard
+matcher in `internal/wildmatch` (a stack of the stars still trying
+positions, where Git's code calls itself) and the history walk in
 `history.Walker` (a priority queue instead of a stack).
 
 **Enforced by:** `forbidigo` (bans `panic` and `recover`), `gocyclo` (at most
@@ -98,12 +100,14 @@ The bounds in mgit, each far above what a real repository needs:
 |----------|-------|--------|
 | `repo.maxSymrefDepth` | 5 | symbolic ref links followed (Git's limit too) |
 | `repo.maxParentDirs` | 4,096 | folders `Find` climbs looking for `.git` |
-| `repo.maxWalkDirs`, `status.maxDirs` | 1,048,576 | folders visited in one walk |
+| `untracked.maxDirs` | 1,048,576 | folders read in one walk of the working tree |
+| `wildmatch.maxSteps` | 4,194,304 | steps to match one path against one pattern |
 | `history.maxTreeDepth` | 4,096 | folders inside folders |
 | `history.maxTrees` | 4,194,304 | trees read for one commit |
 | `history.MaxWalk` | 67,108,864 | commits one history walk visits |
 | `revision.maxTagChain` | 64 | annotated tags followed in a row |
 | `revision.maxGenerations` | 16,777,216 | the `n` in `HEAD~n` |
+| `main.maxStdinPaths` | 16,777,216 | paths `check-ignore --stdin` reads |
 
 Some loops are bounded by the size of their input instead, with the reason
 written next to the bound. The diff engine (internal/diff) works on two texts
@@ -147,8 +151,11 @@ data := make([]byte, size)
 
 Every file mgit reads, and standard input, goes through the small package
 `internal/bounded`, which refuses anything over a limit: 64 KiB for `HEAD`
-or a ref file, 1 MiB for a config file, 1 GiB for the index, an object or a
-file being added. Inside files, counts are checked too: the index's entry
+or a ref file, 1 MiB for a config file, 100 MiB for an ignore or attributes
+file, 1 GiB for the index, an object or a file being added. One reader works another
+way: `check-ignore --stdin` answers each path before it reads the next, so
+it reads one path at a time into a buffer of 64 KiB (`maxStdinPath`), and a
+longer path is an error. Inside files, counts are checked too: the index's entry
 count must fit in the file (`count <= (len(body)-12)/64`), and a path is at
 most 4,096 bytes (`index.CheckPath`).
 

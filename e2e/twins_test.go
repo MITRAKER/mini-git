@@ -120,7 +120,8 @@ func (w *twins) commit(args ...string) {
 // snapshot describes everything checkout and branch can change: HEAD (a
 // file, or a symbolic link), the refs (and where symbolic ones point), the
 // index with git's marks (see TestIndexFlagsMatchGit), what status reports,
-// and every file on disk with its type, permissions and contents.
+// and every file on disk with its type, permissions and contents (not the
+// contents of a special file, such as a FIFO).
 func snapshot(t *testing.T, dir string) string {
 	t.Helper()
 	var b strings.Builder
@@ -161,6 +162,9 @@ func snapshot(t *testing.T, dir string) string {
 			return err
 		case d.IsDir():
 			fmt.Fprintf(&b, "%s/\n", rel)
+			return nil
+		case !info.Mode().IsRegular():
+			fmt.Fprintf(&b, "%s %v\n", rel, info.Mode()) // a FIFO: opening it would wait for a writer
 			return nil
 		}
 		data, err := os.ReadFile(p)

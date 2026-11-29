@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"syscall"
 
@@ -35,11 +34,9 @@ func open(workTree string) *Repo {
 // DefaultBranch is the branch a new repository starts on.
 const DefaultBranch = "main"
 
-// Upper bounds for the loops in this package (coding standard, rule 2).
-const (
-	maxParentDirs = 4096    // how many folders Find climbs looking for .git
-	maxWalkDirs   = 1 << 20 // how many folders ListFiles visits
-)
+// maxParentDirs bounds how many folders Find climbs looking for .git
+// (coding standard, rule 2).
+const maxParentDirs = 4096
 
 // Init creates an empty repository in dir. It is safe to run in an existing
 // repository: nothing that already exists is overwritten. The second result
@@ -205,7 +202,7 @@ func (r *Repo) FolderAt(rel string) (Folder, error) {
 // is a file).
 func (r *Repo) Lstat(rel string) (os.FileInfo, error) {
 	abs := r.AbsPath(rel)
-	behind, err := r.behindSymlink(rel)
+	behind, err := r.BehindSymlink(rel)
 	if err != nil {
 		return nil, err
 	}
@@ -219,9 +216,10 @@ func (r *Repo) Lstat(rel string) (os.FileInfo, error) {
 	return fi, err
 }
 
-// behindSymlink reports whether one of the folders above rel is a symbolic
-// link. It looks at each one with Lstat, which never follows a link.
-func (r *Repo) behindSymlink(rel string) (bool, error) {
+// BehindSymlink reports whether one of the folders above the repository
+// path rel is a symbolic link. It looks at each one with Lstat, which never
+// follows a link.
+func (r *Repo) BehindSymlink(rel string) (bool, error) {
 	dir := ""
 	parts := strings.Split(rel, "/")
 	for _, part := range parts[:len(parts)-1] {
@@ -247,49 +245,6 @@ func (r *Repo) AbsPath(rel string) string {
 // IsGitDirName reports whether a folder name is ".git" in any letter case.
 // Such folders belong to a repository and are never treated as content.
 func IsGitDirName(name string) bool { return strings.EqualFold(name, ".git") }
-
-// ListFiles returns every file and symbolic link under the repository folder
-// rel ("" for the whole working tree), as sorted repository paths. It skips
-// .git folders and special files (see IsFileOrLink). Symbolic links to
-// folders are listed, not followed, which is what Git does too. A folder
-// below the top with a ".git" in it is another repository, which Git would
-// add as a submodule: ListFiles refuses it (ErrNestedRepo) rather than list
-// that repository's files as if they were this one's.
-//
-// It walks the folders with an explicit stack instead of a recursive
-// function (coding standard, rule 1), and visits at most maxWalkDirs folders.
-func (r *Repo) ListFiles(rel string) ([]string, error) {
-	var files []string
-	stack := []string{rel}
-	for visited := 0; len(stack) > 0; visited++ {
-		if visited >= maxWalkDirs {
-			return nil, fmt.Errorf("more than %d folders under %q", maxWalkDirs, rel)
-		}
-		dir := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		entries, err := os.ReadDir(r.AbsPath(dir))
-		if err != nil {
-			return nil, err
-		}
-		for _, de := range entries {
-			child := JoinPath(dir, de.Name())
-			switch {
-			case de.Name() == ".git" && dir != "":
-				return nil, fmt.Errorf("%s %w", dir, ErrNestedRepo)
-			case IsGitDirName(de.Name()):
-				continue
-			case de.IsDir():
-				stack = append(stack, child)
-			case IsFileOrLink(de.Type()):
-				files = append(files, child)
-			}
-			// Anything else (a FIFO, a socket or a device) is skipped, as
-			// Git does: it cannot be stored in a commit.
-		}
-	}
-	sort.Strings(files)
-	return files, nil
-}
 
 // IsFileOrLink reports whether a file mode is something Git can track: a
 // regular file or a symbolic link. FIFOs, sockets and devices are not, and
