@@ -19,7 +19,9 @@ package config
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
+	"os/user"
 	"path/filepath"
 	"strings"
 
@@ -84,8 +86,8 @@ func globalFiles() []string {
 	if xdg := XDGFile("config"); xdg != "" {
 		list = append(list, xdg)
 	}
-	if home, err := os.UserHomeDir(); err == nil {
-		list = append(list, filepath.Join(home, ".gitconfig"))
+	if home, ok := os.LookupEnv("HOME"); ok {
+		list = append(list, home+"/.gitconfig")
 	}
 	return list
 }
@@ -94,13 +96,14 @@ func globalFiles() []string {
 // config folder: $XDG_CONFIG_HOME/git/name, or ~/.config/git/name when
 // XDG_CONFIG_HOME is not set (Git's xdg_config_home). It is "" when
 // neither is known. Like Git, it joins the parts as they are, so the path
-// shows up in messages the way Git shows it.
+// shows up in messages the way Git shows it, and it takes your home folder
+// from $HOME, even an empty one.
 func XDGFile(name string) string {
 	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
 		return xdg + "/git/" + name
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
+	home, ok := os.LookupEnv("HOME")
+	if !ok {
 		return ""
 	}
 	return home + "/.config/git/" + name
@@ -141,7 +144,7 @@ func (c *Config) Bool(key string, def bool) (bool, error) {
 	if !found {
 		return def, nil
 	}
-	if b, ok := parseBool(v); ok {
+	if b, ok := ParseBool(v); ok {
 		return b, nil
 	}
 	return false, fmt.Errorf("bad boolean config value '%s' for '%s'", v, key)
@@ -151,8 +154,11 @@ func (c *Config) Bool(key string, def bool) (bool, error) {
 // into a C int.
 const maxBoolNumber = 1<<31 - 1
 
-// parseBool reads a boolean value (Git's git_parse_maybe_bool).
-func parseBool(v string) (value, ok bool) {
+// ParseBool reads a yes-or-no value the way Git does
+// (git_parse_maybe_bool), in a config file or on the command line: true,
+// yes and on (in any case) are true; false, no, off and "" are false; a
+// number is true unless it is 0. ok is false for anything else.
+func ParseBool(v string) (value, ok bool) {
 	switch strings.ToLower(v) {
 	case "true", "yes", "on":
 		return true, true
@@ -166,12 +172,18 @@ func parseBool(v string) (value, ok bool) {
 // parseNumber reads a number the way Git does (git_parse_signed): spaces,
 // a sign, then digits: decimal, octal after a "0", hexadecimal after "0x".
 // One of the units k, m and g (1024, 1024² and 1024³, in either case) may
-// follow. ok is false for anything else, and for a number beyond ±limit.
+// follow. ok is false for anything else, and for a number outside
+// -limit-1 to limit, what a signed integer whose largest value is limit
+// holds.
 func parseNumber(v string, limit int64) (n int64, ok bool) {
 	s := strings.TrimLeft(v, " \t\n\v\f\r")
 	negative := strings.HasPrefix(s, "-")
 	if negative || strings.HasPrefix(s, "+") {
 		s = s[1:]
+	}
+	most := limit // the largest size the number can have
+	if negative {
+		most = limit + 1 // a C int goes down to -2147483648
 	}
 	base, s := numberBase(s)
 	digits := 0
@@ -180,13 +192,13 @@ func parseNumber(v string, limit int64) (n int64, ok bool) {
 		if d >= base {
 			break
 		}
-		if n > (limit-d)/base {
+		if n > (most-d)/base {
 			return 0, false
 		}
 		n = n*base + d
 	}
 	unit, known := unitFactor(s[digits:])
-	if digits == 0 || !known || n > limit/unit {
+	if digits == 0 || !known || n > most/unit {
 		return 0, false
 	}
 	if negative {
@@ -238,19 +250,120 @@ func unitFactor(unit string) (int64, bool) {
 }
 
 // Path returns the value of a key that names a file, such as
-// core.excludesFile, with a "~" at its start ("~" alone, or "~/...")
-// turned into your home folder, as Git does. found is false when the key
-// is not set.
-func (c *Config) Path(key string) (path string, found bool, err error) {
-	v, found := c.Get(key)
-	if !found || (v != "~" && !strings.HasPrefix(v, "~/")) {
-		return v, found, nil
+// core.excludesFile, read the way Git reads it (git_config_pathname):
+//
+//   - "~" or "~/..." starts in your home folder, $HOME (even an empty one);
+//   - "~name" or "~name/..." starts in the home folder of the user called
+//     name;
+//   - ":(optional)" in front (Git 2.52 and later) means "if there is a file":
+//     when nothing is at the path, the key counts as not set.
+//
+// A relative path stays relative. base is the folder it starts from, which
+// Path needs only to look for an optional file: Git runs at the top of the
+// working tree. found is false when the key is not set. Like Git, Path
+// reads every value the key has, in order, so a bad one anywhere is an
+// error, and the last one wins.
+func (c *Config) Path(key, base string) (path string, found bool, err error) {
+	for _, v := range c.values[normalizeKey(key)] { // bounded by the lines read
+		if path, found, err = expandPath(v, base); err != nil {
+			return "", false, err
+		}
 	}
-	home, err := os.UserHomeDir()
+	return path, found, nil
+}
+
+// optionalPrefix marks a path that may be missing (see Path).
+const optionalPrefix = ":(optional)"
+
+// expandPath reads one value of a path key (see Path). found is false for
+// an optional path with nothing there.
+func expandPath(v, base string) (path string, found bool, err error) {
+	rest, optional := strings.CutPrefix(v, optionalPrefix)
+	if path, err = expandHome(rest); err != nil || !optional {
+		return path, err == nil, err
+	}
+	missing, err := isMissing(path, base)
+	if err != nil || missing {
+		return "", false, err
+	}
+	return path, true, nil
+}
+
+// expandHome turns a "~" or "~name" at the start of a path into a home
+// folder (Git's interpolate_path). Git also expands "%(prefix)/" to the
+// folder it is installed in, which mgit cannot know: that is an error.
+func expandHome(v string) (string, error) {
+	if strings.HasPrefix(v, "%(prefix)/") {
+		return "", fmt.Errorf("cannot expand '%%(prefix)' in: '%s': mgit does not know where Git is installed", v)
+	}
+	if !strings.HasPrefix(v, "~") {
+		return v, nil
+	}
+	end := strings.IndexByte(v, '/')
+	if end < 0 {
+		end = len(v)
+	}
+	home, ok := homeFolder(v[1:end])
+	if !ok {
+		return "", fmt.Errorf("failed to expand user dir in: '%s'", v)
+	}
+	return home + v[end:], nil
+}
+
+// homeFolder returns the home folder of the user called name, or yours
+// ($HOME, as Git takes it) when name is "".
+func homeFolder(name string) (string, bool) {
+	if name == "" {
+		return os.LookupEnv("HOME")
+	}
+	u, err := user.Lookup(name)
 	if err != nil {
-		return "", true, fmt.Errorf("failed to expand user dir in: '%s'", v)
+		return "", false
 	}
-	return home + v[1:], true, nil
+	return u.HomeDir, true
+}
+
+// isMissing reports whether nothing is at path (Git's is_missing_file); a
+// relative path starts at base. Any other trouble looking at it is an
+// error, in Git's words.
+func isMissing(path, base string) (bool, error) {
+	_, err := os.Stat(InFolder(base, path))
+	switch {
+	case err == nil:
+		return false, nil
+	case errors.Is(err, fs.ErrNotExist):
+		return true, nil
+	}
+	var pathErr *fs.PathError
+	if errors.As(err, &pathErr) {
+		err = pathErr.Err // the path is in the message already
+	}
+	return false, fmt.Errorf("could not stat %s: %w", path, err)
+}
+
+// UserFile returns one of your own files that Git reads in every
+// repository: the one the key names (core.excludesFile,
+// core.attributesFile), read with Path, or $XDG_CONFIG_HOME/git/name
+// (~/.config/git/name) when the key is not set. It is "" for no file at
+// all: an empty value, or no home folder to look in. base is where a
+// relative path starts (see Path); the path returned is still relative.
+func (c *Config) UserFile(key, name, base string) (string, error) {
+	path, found, err := c.Path(key, base)
+	if err != nil || found {
+		return path, err
+	}
+	return XDGFile(name), nil
+}
+
+// InFolder returns path as seen from the folder base: a relative path
+// starts there. The two are joined as they are, like Git does, without
+// cleaning ".." the way filepath.Join would (past a symbolic link, "a/.."
+// is not the folder that holds a).
+func InFolder(base, path string) string {
+	if path == "" || base == "" || filepath.IsAbs(path) {
+		return path
+	}
+	return base + "/" + path
 }
 
 // normalizeKey lowercases the section and the name, but not the subsection.

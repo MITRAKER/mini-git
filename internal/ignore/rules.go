@@ -16,9 +16,11 @@ import (
 	"github.com/MITRAKER/mini-git/internal/repo"
 )
 
-// maxFileSize bounds how much of one ignore file mgit reads (coding
-// standard, rule 3). Real ones are a few kilobytes.
-const maxFileSize = 100 << 20
+// maxPatternFile is the size at which Git refuses an ignore file (Git 2.46
+// and later): 100 MiB, counting the newline Git adds after the last line.
+// mgit reads no more than that (coding standard, rule 3); real ignore files
+// are a few kilobytes.
+const maxPatternFile = 100 << 20
 
 // Kind tells Rules.Match what a path is, for the patterns that match
 // folders only.
@@ -35,9 +37,10 @@ const (
 // file and .git/info/exclude; the .gitignore file of a folder is read the
 // first time a path in that folder needs it.
 type Rules struct {
-	r    *repo.Repo
-	ix   *index.Index
-	fold bool // core.ignoreCase: patterns ignore the case of letters
+	r       *repo.Repo
+	ix      *index.Index
+	fold    bool  // core.ignoreCase: patterns ignore the case of letters
+	maxSize int64 // maxPatternFile; smaller in tests
 	// global holds the patterns of .git/info/exclude and of your own
 	// file, in the order Match looks at them.
 	global [][]Pattern
@@ -55,6 +58,12 @@ type Rules struct {
 // does not exist holds no patterns; one that cannot be read is skipped
 // with a warning (see Warnings), as Git does.
 func Load(r *repo.Repo, ix *index.Index) (*Rules, error) {
+	return loadWithLimit(r, ix, maxPatternFile)
+}
+
+// loadWithLimit is Load, refusing ignore files of maxSize bytes or more
+// (counting a newline at the end, as Git does).
+func loadWithLimit(r *repo.Repo, ix *index.Index, maxSize int64) (*Rules, error) {
 	cfg, err := config.Load(r.GitDir)
 	if err != nil {
 		return nil, err
@@ -63,7 +72,10 @@ func Load(r *repo.Repo, ix *index.Index) (*Rules, error) {
 	if err != nil {
 		return nil, err
 	}
-	rs := &Rules{r: r, ix: ix, fold: fold, folders: map[string][]Pattern{}, ignoredFolders: map[string]*Pattern{}}
+	rs := &Rules{
+		r: r, ix: ix, fold: fold, maxSize: maxSize,
+		folders: map[string][]Pattern{}, ignoredFolders: map[string]*Pattern{},
+	}
 	ownPath, ownName, err := ownFile(r, cfg)
 	if err != nil {
 		return nil, err
@@ -85,27 +97,18 @@ func Load(r *repo.Repo, ix *index.Index) (*Rules, error) {
 // ownFile returns your own ignore file for all your repositories: the path
 // to open, and its name as Git shows it. It is core.excludesFile, or
 // $XDG_CONFIG_HOME/git/ignore (~/.config/git/ignore by default) when that
-// is not set. Like Git, which runs at the top of the working tree, mgit
-// takes a relative path from there; an empty core.excludesFile means no
-// file at all.
+// is not set (see config.UserFile). Like Git, which runs at the top of the
+// working tree, mgit takes a relative path from there; an empty
+// core.excludesFile means no file at all.
 func ownFile(r *repo.Repo, cfg *config.Config) (path, name string, err error) {
-	name, found, err := cfg.Path("core.excludesfile")
-	switch {
-	case err != nil:
-		return "", "", err
-	case !found:
-		name = config.XDGFile("ignore")
-	}
-	if name == "" || filepath.IsAbs(name) {
-		return name, name, nil
-	}
-	return filepath.Join(r.WorkTree, name), name, nil
+	name, err = cfg.UserFile("core.excludesfile", "ignore", r.WorkTree)
+	return config.InFolder(r.WorkTree, name), name, err
 }
 
 // readGlobal reads .git/info/exclude or your own ignore file, at path, as
 // Git does: a file that does not exist holds no patterns, one that cannot
-// be read is skipped with a warning, and something else that is not a file
-// (a folder) is an error.
+// be read is skipped with a warning, and something that is not a file (a
+// folder), or a file that is too large, is an error.
 func (rs *Rules) readGlobal(path, name string) ([]Pattern, error) {
 	if path == "" {
 		return nil, nil
@@ -120,15 +123,31 @@ func (rs *Rules) readGlobal(path, name string) ([]Pattern, error) {
 	case !fi.Mode().IsRegular():
 		return nil, fmt.Errorf("cannot use %s as an exclude file: it is not a file", name)
 	}
-	data, err := bounded.ReadFile(path, maxFileSize)
+	data, err := rs.readFile(path)
+	var tooLarge *bounded.TooLargeError
 	switch {
 	case errors.Is(err, fs.ErrPermission):
 		rs.warn(name, err)
 		return nil, nil
+	case errors.As(err, &tooLarge):
+		return nil, fmt.Errorf("cannot use %s as an exclude file: it is %d bytes or more", name, rs.maxSize)
 	case err != nil:
 		return nil, fmt.Errorf("cannot use %s as an exclude file: %w", name, err)
 	}
 	return parse(data, name, ""), nil
+}
+
+// readFile reads an ignore file, refusing one that is too large with a
+// *bounded.TooLargeError: Git adds a newline at the end before it checks
+// the size, so the largest file it takes is one byte short of maxSize.
+func (rs *Rules) readFile(path string) ([]byte, error) {
+	return bounded.ReadFile(path, rs.maxSize-1)
+}
+
+// tooLarge records that the ignore file called name is not read because it
+// is too large, in Git's words.
+func (rs *Rules) tooLarge(name string) {
+	rs.warnings = append(rs.warnings, "ignoring excessively large pattern file: "+name)
 }
 
 // isMissing reports an error that means there is no such file, which Git
@@ -172,12 +191,18 @@ func (rs *Rules) folder(dir string) ([]Pattern, error) {
 // symbolic link: like a file it may not read, a link is skipped with a
 // warning. When there is no file it can read, the index's version counts
 // if the index marks the file skip-worktree (outside a sparse checkout). A
-// folder there holds no patterns.
+// folder there holds no patterns, and neither does a file that is too
+// large, which gets a warning.
 func (rs *Rules) readFolderFile(rel string) ([]byte, error) {
 	fi, err := rs.r.Lstat(rel)
 	switch {
 	case err == nil && fi.Mode().IsRegular():
-		data, readErr := bounded.ReadFile(rs.r.AbsPath(rel), maxFileSize)
+		data, readErr := rs.readFile(rs.r.AbsPath(rel))
+		var tooLarge *bounded.TooLargeError
+		if errors.As(readErr, &tooLarge) {
+			rs.tooLarge(rel) // and no index version: Git did read the file
+			return nil, nil
+		}
 		if !errors.Is(readErr, fs.ErrPermission) {
 			return data, readErr
 		}
@@ -193,7 +218,9 @@ func (rs *Rules) readFolderFile(rel string) ([]byte, error) {
 }
 
 // indexVersion returns the contents of rel as the index has them, if the
-// index marks it skip-worktree.
+// index marks it skip-worktree. Like a file, a version that is too large
+// holds no patterns; Git counts the newline it adds only when the last
+// line has none.
 func (rs *Rules) indexVersion(rel string) ([]byte, error) {
 	e := rs.ix.Get(rel)
 	if e == nil || e.Stage != 0 || !e.SkipWorktree {
@@ -205,6 +232,14 @@ func (rs *Rules) indexVersion(rel string) ([]byte, error) {
 	}
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", rel, err)
+	}
+	size := int64(len(data))
+	if size > 0 && data[size-1] != '\n' {
+		size++
+	}
+	if size > rs.maxSize {
+		rs.tooLarge(rel)
+		return nil, nil
 	}
 	return data, nil
 }

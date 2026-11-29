@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/MITRAKER/mini-git/internal/config"
 	"github.com/MITRAKER/mini-git/internal/index"
 	"github.com/MITRAKER/mini-git/internal/quote"
 	"github.com/MITRAKER/mini-git/internal/repo"
@@ -107,9 +108,18 @@ func (a *statusArgs) modeOption(arg string) bool {
 }
 
 // setModes reads the values of -u and --ignored, which must be spelled
-// exactly as Git spells them.
+// exactly as Git spells them. Since Git 2.45, -u also takes a yes-or-no
+// value, the way a config file says it: -ufalse is -uno, -utrue (or -u1)
+// is -unormal.
 func (a *statusArgs) setModes() error {
-	switch a.untrackedArg {
+	mode := a.untrackedArg
+	if yes, ok := config.ParseBool(mode); ok {
+		mode = "no"
+		if yes {
+			mode = "normal"
+		}
+	}
+	switch mode {
 	case "no":
 		a.opts.Untracked = status.NoUntracked
 	case "normal":

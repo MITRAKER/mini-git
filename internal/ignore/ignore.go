@@ -166,9 +166,11 @@ func (p *Pattern) matchName(name string, fold bool) (bool, error) {
 // matchPath matches a pattern with a "/" against the whole path, from the
 // folder of the pattern's file (Git's match_pathname). Like Git, it first
 // compares the plain characters at the start of the pattern, and gives
-// only the rest to the wildcard matcher. (That is not always the same as
-// matching the whole pattern: "a**/b" matches "ab", because "**/b" left
-// alone is "b in any folder".)
+// only the rest to the wildcard matcher, with the last plain character
+// still in front. The wildcard matcher needs that character to see that
+// the "**" of "foo**/bar" does not start a folder name: without it, Git
+// before 2.52 matched "foo**/bar" with "foobar", as "**/bar" alone means
+// "bar in any folder".
 func (p *Pattern) matchPath(path string, fold bool) (bool, error) {
 	pattern, literal := p.Text, p.literal
 	if strings.HasPrefix(pattern, "/") {
@@ -185,10 +187,10 @@ func (p *Pattern) matchPath(path string, fold bool) (bool, error) {
 		if literal > len(name) || !equal(pattern[:literal], name[:literal], fold) {
 			return false, nil
 		}
-		pattern, name = pattern[literal:], name[literal:]
-		if pattern == "" && name == "" {
+		if literal == len(pattern) && literal == len(name) {
 			return true, nil
 		}
+		pattern, name = pattern[literal-1:], name[literal-1:]
 	}
 	return wildmatch.Match(pattern, name, wildmatch.Pathname|caseFlag(fold))
 }

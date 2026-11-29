@@ -316,24 +316,18 @@ func (c *Checker) globalFiles(cfg *config.Config) ([]string, error) {
 	if os.Getenv("GIT_ATTR_NOSYSTEM") == "" {
 		files = append(files, "/etc/gitattributes")
 	}
-	own, err := personalFile(cfg)
+	// Your own file: core.attributesFile, or $XDG_CONFIG_HOME/git/attributes
+	// (~/.config/git/attributes by default). Like Git, which runs at the top
+	// of the working tree, mgit takes a relative path from there; an empty
+	// core.attributesFile means no file at all.
+	own, err := cfg.UserFile("core.attributesfile", "attributes", c.r.WorkTree)
 	if err != nil {
 		return nil, err
 	}
 	if own != "" {
-		files = append(files, own)
+		files = append(files, config.InFolder(c.r.WorkTree, own))
 	}
 	return append(files, filepath.Join(c.r.GitDir, "info", "attributes")), nil
-}
-
-// personalFile returns your own attribute file: core.attributesFile, or
-// $XDG_CONFIG_HOME/git/attributes (~/.config/git/attributes by default).
-// Like Git, an empty core.attributesFile means no file at all.
-func personalFile(cfg *config.Config) (string, error) {
-	if f, found, err := cfg.Path("core.attributesfile"); found {
-		return f, err
-	}
-	return config.XDGFile("attributes"), nil
 }
 
 // readFile reads an attribute file outside the working tree. A file that

@@ -370,10 +370,9 @@ func (ad *adder) report() error {
 				fmt.Fprintln(os.Stderr, p)
 			}
 		}
-		if ad.hint() {
+		if ad.hint() { // in the words of Git 2.48 and later
 			fmt.Fprint(os.Stderr, "hint: Use -f if you really want to add them.\n"+
-				"hint: Turn this message off by running\n"+
-				"hint: \"git config advice.addIgnoredFile false\"\n")
+				"hint: Disable this message with \"git config set advice.addIgnoredFile false\"\n")
 		}
 	}
 	switch {

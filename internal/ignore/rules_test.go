@@ -3,6 +3,7 @@ package ignore
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -162,6 +163,12 @@ func TestOwnFile(t *testing.T) {
 	writeFile(t, gitconfig, "[core]\n\texcludesFile =\n")
 	decides(t, load(t, r), File, map[string]string{"a.xdg": ""})
 
+	// ":(optional)" and nothing there: as if it were not set (Git 2.52).
+	writeFile(t, gitconfig, "[core]\n\texcludesFile = :(optional)~/none\n")
+	decides(t, load(t, r), File, map[string]string{"a.xdg": filepath.Join(home, "xdg") + "/git/ignore:1:*.xdg"})
+	writeFile(t, gitconfig, "[core]\n\texcludesFile = :(optional)my-ignores\n")
+	decides(t, load(t, r), File, map[string]string{"a.rel": "my-ignores:1:*.rel", "a.xdg": ""})
+
 	// Missing: no patterns, no warning.
 	writeFile(t, gitconfig, "[core]\n\texcludesFile = /no/such/file\n")
 	if rs := load(t, r); len(rs.Warnings()) != 0 {
@@ -258,6 +265,65 @@ func TestSkipWorktreeFile(t *testing.T) {
 	}
 	if _, err := rs.Match("broken/a", File); err == nil {
 		t.Error("Match read a missing object without an error")
+	}
+}
+
+// Like Git (2.46 and later), mgit does not take an ignore file of maxSize
+// bytes or more, counting the newline Git adds after the last line: a
+// .gitignore holds no patterns then, with a warning, and .git/info/exclude
+// or your own file is an error.
+func TestLargeFiles(t *testing.T) {
+	const maxSize = 10
+	r, home := newRepo(t)
+	writeFile(t, r.AbsPath("fits/.gitignore"), "*.x\n#2345") // 9 bytes, and the newline
+	writeFile(t, r.AbsPath("big/.gitignore"), "*.x\n#23456")
+	ix := &index.Index{}
+	skip := func(path, content string) {
+		t.Helper()
+		h, err := r.Objects.Write(object.Blob, []byte(content))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := ix.Set(&index.Entry{Path: path, Mode: index.ModeFile, Hash: h, SkipWorktree: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	skip("blob-fits/.gitignore", "*.x\n#2345\n") // 10 bytes with its newline: Git adds none
+	skip("blob-big/.gitignore", "*.x\n#23456")   // 10 bytes, and the newline Git adds
+	skip("big/.gitignore", "*.x\n")              // not read: Git did read the file on disk
+	rs, err := loadWithLimit(r, ix, maxSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decides(t, rs, File, map[string]string{
+		"fits/a.x": "fits/.gitignore:1:*.x", "big/a.x": "",
+		"blob-fits/a.x": "blob-fits/.gitignore:1:*.x", "blob-big/a.x": "",
+	})
+	warnings := slices.Sorted(slices.Values(rs.Warnings()))
+	want := []string{
+		"ignoring excessively large pattern file: big/.gitignore",
+		"ignoring excessively large pattern file: blob-big/.gitignore",
+	}
+	if !slices.Equal(warnings, want) {
+		t.Errorf("warnings = %q, want %q", warnings, want)
+	}
+
+	exclude := filepath.Join(r.GitDir, "info", "exclude")
+	writeFile(t, exclude, "*.x\n#2345")
+	if _, err := loadWithLimit(r, ix, maxSize); err != nil {
+		t.Errorf("a .git/info/exclude that fits: %v", err)
+	}
+	writeFile(t, exclude, "*.x\n#23456")
+	want1 := "cannot use .git/info/exclude as an exclude file: it is 10 bytes or more"
+	if _, err := loadWithLimit(r, ix, maxSize); err == nil || err.Error() != want1 {
+		t.Errorf("a .git/info/exclude too large: %v, want %q", err, want1)
+	}
+	writeFile(t, exclude, "")
+	writeFile(t, filepath.Join(home, "mine"), "*.x\n#23456")
+	writeFile(t, filepath.Join(home, "gitconfig"), "[core]\n\texcludesFile = ~/mine\n")
+	want1 = "cannot use " + home + "/mine as an exclude file: it is 10 bytes or more"
+	if _, err := loadWithLimit(r, ix, maxSize); err == nil || err.Error() != want1 {
+		t.Errorf("your own file too large: %v, want %q", err, want1)
 	}
 }
 

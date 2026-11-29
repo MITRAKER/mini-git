@@ -116,12 +116,21 @@ func TestMatches(t *testing.T) {
 		{"a/b", "", "a/bc", false, false},
 		{"a/b*", "", "a/b", false, true},
 		{"abc/d", "", "ab", false, false}, // the plain start is longer than the path
-		// Git compares the plain start first and matches only the rest:
-		// "a**/b" matches "ab", since "**/b" alone may match "b".
-		{"a**/b", "", "ab", false, true},
+		// Git compares the plain start first and gives the rest to the
+		// wildcard matcher with the last plain character, so that "**" in
+		// "a**/b" is two stars, not "any folders". Before Git 2.52, "a**/b"
+		// matched "ab" and "a/x/b".
+		{"a**/b", "", "ab", false, false},
 		{"a**/b", "", "a/b", false, true},
-		{"a**/b", "", "a/x/b", false, true},
+		{"a**/b", "", "axy/b", false, true},
+		{"a**/b", "", "a/x/b", false, false},
 		{"a**/b", "", "axb", false, false},
+		{"a/**/b", "", "a/b", false, true}, // the plain start ends with "/"
+		{"a/**/b", "", "a/x/y/b", false, true},
+		{"a/**/b", "", "ab", false, false},
+		{"/x/**", "", "x/y", false, true},
+		{"x/a*", "s/", "s/x/abc", false, true},
+		{"X/a*", "s/", "s/x/Abc", true, true},
 	}
 	for _, c := range cases {
 		p := newPattern(c.pattern, "", c.base, 0)

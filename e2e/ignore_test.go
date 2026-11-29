@@ -237,13 +237,39 @@ func TestStatusIgnoredMatchesGit(t *testing.T) {
 func TestStatusRefusesBadModesLikeGit(t *testing.T) {
 	dir := newRepo(t)
 	for _, args := range [][]string{
-		{"-ufalse"}, {"-u", "-uNo"}, {"--untracked-files="}, {"--ignored=yes"}, {"--ignored="},
-		{"-uno", "--ignored=matching"},
+		{"-uNORMAL"}, {"-u", "-uAll"}, {"-umaybe"}, {"--untracked-files=2x"}, {"--ignored=yes"},
+		{"--ignored="}, {"--ignored=Matching"}, {"-uno", "--ignored=matching"}, {"-ufalse", "--ignored=matching"},
 	} {
 		g := execIn(dir, nil, "", "git", append([]string{"status"}, args...)...)
 		m := execIn(dir, nil, "", mgitBin, append([]string{"status"}, args...)...)
 		if g.err == nil || m.err == nil {
 			t.Errorf("status %s: git error %v, mgit error %v; want both to refuse", strings.Join(args, " "), g.err, m.err)
+		}
+	}
+}
+
+// Since Git 2.45, -u also takes a yes-or-no value: -ufalse is -uno, and
+// -utrue -unormal. With an older git, mgit is only compared with itself.
+func TestStatusYesNoUntrackedMatchesGit(t *testing.T) {
+	dir := t.TempDir()
+	ignoreTree(t, dir)
+	newGit := gitAtLeast(t, "2.45")
+	for _, c := range []struct{ value, mode string }{
+		{"false", "no"}, {"Off", "no"}, {"0", "no"}, {"0x0", "no"}, {"", "no"}, {"NO", "no"},
+		{"true", "normal"}, {"YES", "normal"}, {"on", "normal"}, {"1", "normal"}, {"-1", "normal"},
+		{" 2", "normal"}, // a number may start with spaces
+	} {
+		value, mode := c.value, c.mode
+		args := []string{"status", "--untracked-files=" + value}
+		m := execIn(dir, nil, "", mgitBin, append(args, "--short")...)
+		want := mgit(t, dir, "status", "--short", "-u"+mode)
+		if m.err != nil || m.stdout != want {
+			t.Errorf("mgit %q (%v):\n%s%s\nwant, as -u%s:\n%s", args, m.err, m.stdout, m.stderr, mode, want)
+		}
+		if newGit {
+			if g := git(t, dir, append(args, "--porcelain")...); g != m.stdout {
+				t.Errorf("%q:\ngit:\n%s\nmgit:\n%s", args, g, m.stdout)
+			}
 		}
 	}
 }
@@ -285,7 +311,7 @@ func TestAddIgnoredMatchesGit(t *testing.T) {
 		g := execIn(filepath.Join(w.git, c.sub), nil, "", "git", args...)
 		m := execIn(filepath.Join(w.mgit, c.sub), nil, "", mgitBin, args...)
 		what := strings.Join(args, " ")
-		if exitCode(g.err) != exitCode(m.err) || g.stderr != m.stderr {
+		if exitCode(g.err) != exitCode(m.err) || newAdvice(g.stderr) != m.stderr {
 			t.Errorf("%s (in %q):\ngit (exit %d):\n%s\nmgit (exit %d):\n%s", what, c.sub,
 				exitCode(g.err), g.stderr, exitCode(m.err), m.stderr)
 		}
@@ -293,6 +319,14 @@ func TestAddIgnoredMatchesGit(t *testing.T) {
 			t.Errorf("%s: the repositories differ afterwards\ngit:\n%s\nmgit:\n%s", what, gs, ms)
 		}
 	}
+}
+
+// newAdvice puts the hint of git before 2.48 on how to turn the hint off
+// in the words of newer Git, which mgit uses.
+func newAdvice(stderr string) string {
+	return strings.ReplaceAll(stderr,
+		"hint: Turn this message off by running\nhint: \"git config advice.addIgnoredFile false\"\n",
+		"hint: Disable this message with \"git config set advice.addIgnoredFile false\"\n")
 }
 
 // The hint after the list of ignored paths can be turned off.
@@ -392,5 +426,88 @@ func TestIgnoreFileLinksAreNotFollowedLikeGit(t *testing.T) {
 	}
 	if gs, ms := snapshot(t, w.git), snapshot(t, w.mgit); gs != ms {
 		t.Errorf("the repositories differ afterwards\ngit:\n%s\nmgit:\n%s", gs, ms)
+	}
+}
+
+// Git compares the plain start of a pattern on its own, and since Git 2.52
+// gives the wildcard matcher its last character too, so that the "**" of
+// "a**/b" is no "any folders": "a**/b" does not match "ab" (lesson 7.3).
+func TestStarsAfterPlainTextMatchGit(t *testing.T) {
+	if !gitAtLeast(t, "2.52") {
+		t.Skip("git before 2.52 matches \"a**/b\" with \"ab\"")
+	}
+	dir := t.TempDir()
+	git(t, dir, "init", "-q")
+	writeFile(t, dir, ".gitignore", "a**/b\nc/**/d\nx*y**/z\ns/t**\n/u**/v\n", 0o644)
+	writeFile(t, dir, "sub/.gitignore", "e**/f\n", 0o644)
+	args := []string{"check-ignore", "-v", "-n", "ab", "a/b", "axy/b", "a/x/b", "c/d", "c/d/d", "cd",
+		"xyz", "xay/z", "x/y/z", "xy/q/z", "s/t", "s/tt/u", "s/t/u", "uv", "u/v", "u/w/v",
+		"sub/ef", "sub/e/f", "sub/exf", "sub/e/x/f", "ef"}
+	g := execIn(dir, nil, "", "git", args...)
+	m := execIn(dir, nil, "", mgitBin, args...)
+	if g.stdout != m.stdout || exitCode(g.err) != exitCode(m.err) {
+		t.Errorf("git (exit %d):\n%s%s\nmgit (exit %d):\n%s%s", exitCode(g.err), g.stdout, g.stderr,
+			exitCode(m.err), m.stdout, m.stderr)
+	}
+}
+
+// Since Git 2.52, a path in the config can start with ":(optional)": when
+// there is no file, the setting counts as not set, so your own ignore file
+// is the default one again.
+func TestOptionalExcludesFileMatchesGit(t *testing.T) {
+	if !gitAtLeast(t, "2.52") {
+		t.Skip("git before 2.52 takes \":(optional)\" as part of the path")
+	}
+	dir := t.TempDir()
+	git(t, dir, "init", "-q")
+	writeFile(t, dir, "home/.config/git/ignore", "*.default\n", 0o644)
+	writeFile(t, dir, "mine", "*.mine\n", 0o644)
+	env := map[string]string{"HOME": filepath.Join(dir, "home")}
+	for _, value := range []string{":(optional)mine", ":(optional)none", ":(optional)~/none", ":(optional)~/.config/git/ignore"} {
+		git(t, dir, "config", "core.excludesFile", value)
+		args := []string{"check-ignore", "-v", "-n", "a.default", "a.mine"}
+		g := execIn(dir, env, "", "git", args...)
+		m := execIn(dir, env, "", mgitBin, args...)
+		if g.stdout != m.stdout || exitCode(g.err) != exitCode(m.err) {
+			t.Errorf("core.excludesFile = %s:\ngit (exit %d):\n%s%s\nmgit (exit %d):\n%s%s", value,
+				exitCode(g.err), g.stdout, g.stderr, exitCode(m.err), m.stdout, m.stderr)
+		}
+	}
+}
+
+// Since Git 2.46, an ignore file of 100 MiB or more is not read: a
+// .gitignore is skipped with a warning, and your own file is an error. One
+// byte less is read: Git adds a newline at the end, and refuses more than
+// 100 MiB. (The files are sparse: they take almost no room on the disk.)
+func TestLargeIgnoreFilesMatchGit(t *testing.T) {
+	if !gitAtLeast(t, "2.46") {
+		t.Skip("git before 2.46 reads an ignore file of any size")
+	}
+	const limit = 100 << 20
+	dir := t.TempDir()
+	git(t, dir, "init", "-q")
+	for name, size := range map[string]int64{"big/.gitignore": limit, "fits/.gitignore": limit - 1, "mine": limit} {
+		writeFile(t, dir, name, "*.x\n", 0o644)
+		if err := os.Truncate(filepath.Join(dir, name), size); err != nil {
+			t.Fatal(err)
+		}
+	}
+	args := []string{"check-ignore", "-v", "-n", "big/a.x", "fits/a.x"}
+	g := execIn(dir, nil, "", "git", args...)
+	m := execIn(dir, nil, "", mgitBin, args...)
+	const warning = "warning: ignoring excessively large pattern file: big/.gitignore\n"
+	if g.stdout != m.stdout || exitCode(g.err) != exitCode(m.err) || g.stderr != warning || m.stderr != warning {
+		t.Errorf("git (exit %d):\n%s%s\nmgit (exit %d):\n%s%s", exitCode(g.err), g.stdout, g.stderr,
+			exitCode(m.err), m.stdout, m.stderr)
+	}
+
+	// Git warns, then stops: "fatal: cannot use mine as an exclude file".
+	git(t, dir, "config", "core.excludesFile", "mine")
+	g = execIn(dir, nil, "", "git", args...)
+	m = execIn(dir, nil, "", mgitBin, args...)
+	const refusal = "cannot use mine as an exclude file"
+	if exitCode(g.err) != exitCode(m.err) || !strings.Contains(g.stderr, refusal) || !strings.Contains(m.stderr, refusal) {
+		t.Errorf("a large core.excludesFile:\ngit (exit %d):\n%s\nmgit (exit %d):\n%s", exitCode(g.err), g.stderr,
+			exitCode(m.err), m.stderr)
 	}
 }
