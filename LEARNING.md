@@ -2316,8 +2316,19 @@ Two of these come from the config, and mgit now reads such settings the
 way Git does (`Config.Bool` and `Config.Path`). `core.ignoreCase` is a
 yes/no setting: `true`, `yes`, `on` and any number but 0 mean yes, `false`,
 `no`, `off`, `0` and an empty value mean no, and anything else stops the
-command with `bad boolean config value`. `core.excludesFile` names a file,
-and a `~/` at its start means your home folder.
+command with `bad boolean config value`. `core.excludesFile` names a file.
+A `~/` at its start means your home folder, and `~mitra/` the home folder
+of the user `mitra`. Since Git 2.52, `:(optional)` in front means "if there
+is such a file": `:(optional)~/.gitignore_global` does nothing on a
+computer that has no such file, and Git goes back to
+`~/.config/git/ignore` as if the setting were not there.
+
+Since Git 2.46, an ignore file of **100 MiB or more** is not read at all.
+A `.gitignore` that large is skipped with `warning: ignoring excessively
+large pattern file`, and your own file or `.git/info/exclude` stops the
+command. Real ones are a few kilobytes; the limit is there so that a
+strange file cannot eat all the memory, which is also why mgit reads no
+file without a limit (coding standard, rule 3).
 
 ### 7.2 Reading a pattern
 
@@ -2406,10 +2417,16 @@ thousands of years. mgit counts its steps and gives up with an error after
 4,194,304 (rule 2), which no real pattern comes near.
 
 One more thing Git does, and mgit copies. For a pattern with a `/`, Git
-compares the plain characters at its start itself, and gives only the
-rest to `dowild`. That is not always the same as matching the whole
-pattern: `a**/b` matches `ab`, because what is left, `**/b`, may stand for
-no folder. A quirk, but mgit's promise is Git's answers, quirks included.
+compares the plain characters at its start itself, which is quick, and
+gives the rest to `dowild`. Until Git 2.52, "the rest" was everything after
+the plain characters, and that changed some answers: `a**/b` matched `ab`.
+Left alone, `**/b` may stand for no folder at all, but after an `a`, `**`
+is just two stars, which match no `/`. Git 2.52 fixed it by giving `dowild`
+the last plain character too, `a**/b`, so that `dowild` sees what comes
+before the stars. mgit does the same (`matchPath`, in
+`internal/ignore/ignore.go`): `a**/b` matches `a/b` and `ax/b`, but neither
+`ab` nor `a/x/b`. How mgit found out that Git had changed is a story of its
+own (7.11).
 
 ### 7.4 An ignored folder hides everything in it
 
@@ -2487,8 +2504,11 @@ Row by row:
   looked into, so `-uall` changes nothing.
 
 `--ignored=no` is the default, and `--ignored=matching` with `-uno` is an
-error, as in Git. In the long format, the ignored files get a section of
-their own, `Ignored files:`, after the untracked ones.
+error, as in Git. Since Git 2.45, `-u` also takes a yes-or-no value, the
+way the config spells it: `-ufalse` (or `-u0`) is `-uno`, and `-utrue`
+(or `-u1`) is `-unormal`. Any other word, `-uNormal` included, is an error.
+In the long format, the ignored files get a section of their own, `Ignored
+files:`, after the untracked ones.
 
 ### 7.6 Walking the working tree, without recursion
 
@@ -2544,8 +2564,7 @@ $ mgit add a.o new.c
 The following paths are ignored by one of your .gitignore files:
 a.o
 hint: Use -f if you really want to add them.
-hint: Turn this message off by running
-hint: "git config advice.addIgnoredFile false"
+hint: Disable this message with "git config set advice.addIgnoredFile false"
 $ echo $?
 1
 $ mgit status --short
@@ -2558,6 +2577,10 @@ A  new.c
 something was refused. A file inside an ignored folder is reported by the
 folder's name: `mgit add build/bin` names `build`. `-f` (`--force`) adds
 whatever you name, ignored or not.
+
+The last hint is in the words of Git 2.48 and later. `git config set` is
+new too (Git 2.46): with an older git, the same command is `git config
+advice.addIgnoredFile false`, and mgit reads the setting either way.
 
 One case looks like a contradiction. Say `dist/` is ignored, but
 `dist/app.js` was added with `-f` long ago and has changed since. `mgit
@@ -2618,6 +2641,15 @@ forever.
   reads `-su` as `-s -u`), and does not read `status.showUntrackedFiles`.
   `check-ignore` takes only the pathspec magic that Git allows there, `:/`
   and `:(top)`, and words its refusal of the rest in its own way.
+- **A warning about an ignore file** is printed once per command. Git
+  prints it each time it reads the file again, which `check-ignore` does
+  when the paths you ask about go back and forth between folders.
+- **Paths in the config.** `%(prefix)/` at the start of one means the
+  folder Git is installed in, which mgit cannot know: mgit stops with an
+  error. A path setting with no `=` at all stops Git with `missing value`;
+  mgit reads it as the word `true`, as it does for a yes/no setting. And
+  Git checks these paths in every command, mgit only when it needs the
+  file.
 - **Not there yet:** `git clean`, `ls-files --others` and `--ignored`,
   `add -n`, and Git's *untracked cache* (`core.untrackedCache`), which
   remembers what each folder held to make `status` faster.
@@ -2632,8 +2664,10 @@ As in the earlier steps, the answer key is Git itself:
    matches itself with every character escaped. Git's own test table could
    not be copied: its license (the GPL) is not mgit's (MIT).
    `internal/ignore` checks the order of the files, unreadable files, where
-   your own file is, and a `.gitignore` read from the index in a sparse
-   checkout. `internal/untracked` walks a tree with every case of 7.6 (a
+   your own file is, a `.gitignore` read from the index in a sparse
+   checkout, and the 100 MiB limit (with a limit of 10 bytes, so that the
+   test needs no large files). `internal/config` checks yes/no values and
+   paths, `~name` and `:(optional)` included. `internal/untracked` walks a tree with every case of 7.6 (a
    nested repository, an ignored one, a submodule, a FIFO, empty folders,
    a tracked file replaced by a folder) in every mode, and compares with
    lists recorded from Git.
@@ -2652,6 +2686,56 @@ As in the earlier steps, the answer key is Git itself:
    in twin copies (lesson 5.7) and compares the output, the exit status and
    the repository left behind. `TestCheckIgnoreOptionsMatchGit` tries 32
    calls of `check-ignore`, mistakes included.
+4. **What newer Git changed** (7.11). `-u` with yes-or-no values, `a**/b`
+   and its neighbors, `:(optional)`, and two `.gitignore` files at the
+   100 MiB limit, one byte apart (and your own file over it), compared
+   with a git new enough to have each change. The large files are
+   *sparse*: they hold only zeros after the first line, which the file
+   system does not store, so they take almost no room on the disk.
+
+### 7.11 When Git itself changes
+
+mgit's tests compare it with the git installed on the machine that runs
+them. Step 6a was written next to git 2.43, and every comparison passed.
+Then the pull request ran on GitHub's machines, which had git 2.56, and two
+tests failed: `git status -ufalse` worked there, and `git add` printed its
+hint in other words. The answer key had changed. Git is not a fixed
+target: a new version comes out every three months or so.
+
+So the next step was to read what changed between the two versions: the
+release notes, and the source of Git 2.55 next to that of 2.43, for every
+function this step copies. Six changes touch this step:
+
+| Since | What changed | Where |
+|-------|--------------|-------|
+| 2.45 | `status -u` takes yes-or-no values | 7.5 |
+| 2.46 | an ignore file of 100 MiB or more is not read | 7.1 |
+| 2.48 | the hint of `add` says `Disable this message with ...` | 7.7 |
+| 2.52 | `a**/b` no longer matches `ab` | 7.3 |
+| 2.52 | a path in the config may start with `:(optional)` | 7.1 |
+| newer | `-2147483648` is a number too, for a yes/no setting | |
+
+The two failed tests found the first and the third. The others no test
+had looked at: they came from reading the code. That reading also found a
+mistake of mgit's own, in every version: `~mitra/` in a path means that
+user's home folder, and mgit had left it alone.
+
+Which Git should mgit follow? The newest, since that is what people
+install, and what every older git becomes. The tests had to pass with
+both, so:
+
+- A test of something that changed asks git for its version first
+  (`gitAtLeast`, in `e2e/helpers_test.go`) and compares with git only when
+  it is new enough. Otherwise it compares mgit with itself (`-ufalse`
+  against `-uno`), or it is skipped, and says why.
+- Where only the words changed, the test turns git's old words into the
+  new ones before it compares (`newAdvice`, in `e2e/ignore_test.go`).
+- The unit tests do not run git at all: they hold the new answers.
+
+The lesson for your own projects: fix the versions of what you can (mgit's
+`go.mod` names the exact Go, and the CI the exact linter), and when you
+cannot (the git on GitHub's machines changes under you), write down in the
+tests which version an answer belongs to.
 
 ### Try it
 
@@ -2668,6 +2752,7 @@ mgit status --short --ignored           # now they show, after !!
 mgit status --short --ignored -uall     # every ignored file, one by one
 mgit status --short --ignored=matching  # just what the patterns match
 mgit status --ignored                   # the long format: "Ignored files:"
+mgit status --short -ufalse             # the same as -uno (Git 2.45 and later)
 
 # Which rule hides it?
 mgit check-ignore -v build/sub/deep logs/today.log docs/draft.o
@@ -2744,6 +2829,11 @@ rm .git/info/exclude
     home folder and put your editor's files there. Check with
     `mgit check-ignore -v` that the source is now that file. Why is that
     better than adding them to every project's `.gitignore`?
+11. **Which git?** Run `git version`. In Git's release notes
+    (`Documentation/RelNotes` in its source), find the version that taught
+    `git status -u` to take `false`. Then find one more change in a later
+    version that touches a command mgit has, and write a test for it that
+    runs only with a git new enough (`gitAtLeast`).
 
 ---
 
