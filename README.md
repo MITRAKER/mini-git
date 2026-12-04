@@ -29,7 +29,7 @@ suite uses that to check every result against Git itself.
 | Engineering | CI/CD, linters, security scanning, NASA/JPL coding rules | done |
 | 4. Branches | `branch`, `checkout` | done |
 | 5. Diff | `diff` | done |
-| 6. Stretch | `merge`, `.gitignore`, tags | next |
+| 6. Stretch | `merge`, `.gitignore`, `tag` | done |
 
 ## Quick start
 
@@ -51,6 +51,29 @@ echo "hello again" >> hello.txt
 git log               # real Git understands the repository too
 ```
 
+## Step 6 walkthrough
+
+[Watch the terminal recording](docs/step-6-demo.mp4). The demo stages files
+with ignore rules, combines two branches, rejects an overlapping edit, and
+reads an annotated mgit tag with Git.
+
+- `mgit merge <revision>` fast-forwards when possible or creates a two-parent
+  commit from a single common base. `--ff-only` requires a fast-forward.
+  `--no-ff` forces a merge commit when the branches are related. Supply `-m`
+  before the revision to set its message.
+- `mgit status` and `mgit add` apply nested `.gitignore` files, `.git/info/exclude`,
+  and Git's global excludes. Rules can include negation and `**`. Previously
+  tracked files stay tracked.
+- `mgit tag [<name> [<object>]]` lists or creates lightweight tags. Use
+  `mgit tag -a -m "Release notes" v1.0` for an annotated tag and
+  `mgit tag -d v1.0` to delete it.
+
+The merge engine combines straightforward path changes and non-overlapping
+text edits. Overlapping edits, binary conflicts, and file/directory collisions
+are reported before changing the index or working tree. Rename detection,
+custom merge drivers, signed tags, recursive merge bases, and a Git-style
+conflict resolution session are outside this implementation.
+
 ## Layout
 
 ```
@@ -59,9 +82,11 @@ internal/object/   objects: hashing, zlib storage, trees, commits, pack indexes
 internal/repo/     finding/creating repositories, HEAD, refs and packed-refs
 internal/index/    the staging area in Git's binary index format
 internal/status/   comparing HEAD, the index and the working tree
+internal/ignore/   worktree exclusion rules and pattern matching
 internal/history/  index -> trees -> commits, identity, walking history
 internal/revision/ names like HEAD~2, main, v1.0^{} and HEAD:path
 internal/checkout/ switching the files and the index from one commit to another
+internal/merge/    finding a common ancestor and combining two snapshots
 internal/diff/     comparing two texts line by line, as Git's xdiff does
 internal/patch/    finding the files that differ, and printing them as patches
 internal/attr/     reading .gitattributes, to refuse what mgit cannot follow yet

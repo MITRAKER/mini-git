@@ -259,6 +259,12 @@ func IsGitDirName(name string) bool { return strings.EqualFold(name, ".git") }
 // It walks the folders with an explicit stack instead of a recursive
 // function (coding standard, rule 1), and visits at most maxWalkDirs folders.
 func (r *Repo) ListFiles(rel string) ([]string, error) {
+	return r.ListFilesFiltered(rel, nil)
+}
+
+// ListFilesFiltered is ListFiles with a filter that can skip directory
+// subtrees before they are read. The starting directory is always read.
+func (r *Repo) ListFilesFiltered(rel string, skipDir func(string) (bool, error)) ([]string, error) {
 	var files []string
 	stack := []string{rel}
 	for visited := 0; len(stack) > 0; visited++ {
@@ -267,28 +273,50 @@ func (r *Repo) ListFiles(rel string) ([]string, error) {
 		}
 		dir := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
-		entries, err := os.ReadDir(r.AbsPath(dir))
+		children, folders, err := r.filesInDir(dir, skipDir)
 		if err != nil {
 			return nil, err
 		}
-		for _, de := range entries {
-			child := JoinPath(dir, de.Name())
-			switch {
-			case de.Name() == ".git" && dir != "":
-				return nil, fmt.Errorf("%s %w", dir, ErrNestedRepo)
-			case IsGitDirName(de.Name()):
-				continue
-			case de.IsDir():
-				stack = append(stack, child)
-			case IsFileOrLink(de.Type()):
-				files = append(files, child)
-			}
-			// Anything else (a FIFO, a socket or a device) is skipped, as
-			// Git does: it cannot be stored in a commit.
-		}
+		files = append(files, children...)
+		stack = append(stack, folders...)
 	}
 	sort.Strings(files)
 	return files, nil
+}
+
+func (r *Repo) filesInDir(dir string, skipDir func(string) (bool, error)) (files, folders []string, err error) {
+	entries, err := os.ReadDir(r.AbsPath(dir))
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, de := range entries {
+		child := JoinPath(dir, de.Name())
+		switch {
+		case de.Name() == ".git" && dir != "":
+			return nil, nil, fmt.Errorf("%s %w", dir, ErrNestedRepo)
+		case IsGitDirName(de.Name()):
+			continue
+		case de.IsDir():
+			skip, err := shouldSkipDir(skipDir, child)
+			if err != nil {
+				return nil, nil, err
+			}
+			if !skip {
+				folders = append(folders, child)
+			}
+		case IsFileOrLink(de.Type()):
+			files = append(files, child)
+		}
+		// Other types, such as devices and sockets, cannot go in commits.
+	}
+	return files, folders, nil
+}
+
+func shouldSkipDir(skipDir func(string) (bool, error), dir string) (bool, error) {
+	if skipDir == nil {
+		return false, nil
+	}
+	return skipDir(dir)
 }
 
 // IsFileOrLink reports whether a file mode is something Git can track: a

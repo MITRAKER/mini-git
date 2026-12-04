@@ -23,6 +23,8 @@ Everyday commands ("porcelain"):
   log          show the commit history
   branch       list, create or delete branches
   checkout     switch branches, or look at an old commit
+  merge        bring another revision into the current branch
+  tag          list, create or delete tags
   version      print mgit's version
 
 Building blocks ("plumbing"):
@@ -73,8 +75,6 @@ func dispatch(name string, args []string, out *output) (known bool, err error) {
 	case "help", "-h", "--help":
 		out.printf("%s", usageText)
 		return true, nil
-	case "version", "--version":
-		return true, runVersion(args, out)
 	case "init":
 		return true, runInit(args, out)
 	case "add":
@@ -91,6 +91,10 @@ func dispatch(name string, args []string, out *output) (known bool, err error) {
 		return true, runBranch(args, out)
 	case "checkout":
 		return true, runCheckout(args, out)
+	case "merge":
+		return true, runMerge(args, out)
+	case "tag":
+		return true, runTag(args, out)
 	}
 	return dispatchPlumbing(name, args, out)
 }
@@ -99,6 +103,8 @@ func dispatch(name string, args []string, out *output) (known bool, err error) {
 // everyday commands) are built from.
 func dispatchPlumbing(name string, args []string, out *output) (known bool, err error) {
 	switch name {
+	case "version", "--version":
+		return true, runVersion(args, out)
 	case "hash-object":
 		return true, runHashObject(args, out)
 	case "cat-file":

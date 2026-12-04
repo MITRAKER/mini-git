@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/MITRAKER/mini-git/internal/ignore"
 	"github.com/MITRAKER/mini-git/internal/index"
 	"github.com/MITRAKER/mini-git/internal/object"
 	"github.com/MITRAKER/mini-git/internal/quote"
@@ -23,7 +24,7 @@ import (
 // skip-worktree (see leftAlone). A path that matches nothing but
 // skip-worktree entries is reported once the other paths are added, and the
 // command fails.
-func runAdd(args []string) error {
+func runAdd(args []string) (err error) {
 	if len(args) == 0 {
 		return errors.New("nothing specified, nothing added (try 'mgit add .')")
 	}
@@ -31,29 +32,46 @@ func runAdd(args []string) error {
 	if err != nil {
 		return err
 	}
-	ix, err := index.Read(r.IndexPath())
+	checker, err := ignore.Load(r)
 	if err != nil {
 		return err
 	}
-	var sparse []string
+	ix, lock, err := index.ReadLocked(r.IndexPath())
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, lock.Rollback()) }()
+	var sparse, ignored []string
 	for _, arg := range args {
-		onlySparse, err := addPath(r, ix, arg)
-		if err != nil {
+		onlySparse, err := addPath(r, ix, checker, arg)
+		switch {
+		case errors.Is(err, errIgnoredPath):
+			ignored = append(ignored, arg)
+		case err != nil:
 			return err
-		}
-		if onlySparse {
+		case onlySparse:
 			sparse = append(sparse, arg)
 		}
 	}
 	status.CheckRacy(r, ix)
-	if err := ix.Write(r.IndexPath()); err != nil {
+	if err := ix.CommitLocked(lock); err != nil {
 		return err
 	}
-	if len(sparse) > 0 {
-		return fmt.Errorf("these paths are outside the sparse checkout (marked skip-worktree), "+
-			"so they were not updated in the index:\n%s", strings.Join(sparse, "\n"))
+	return addWarnings(ignored, sparse)
+}
+
+var errIgnoredPath = errors.New("ignored path")
+
+func addWarnings(ignored, sparse []string) error {
+	var errs []error
+	if len(ignored) > 0 {
+		errs = append(errs, fmt.Errorf("these paths are ignored:\n%s", strings.Join(ignored, "\n")))
 	}
-	return nil
+	if len(sparse) > 0 {
+		errs = append(errs, fmt.Errorf("these paths are outside the sparse checkout (marked skip-worktree), "+
+			"so they were not updated in the index:\n%s", strings.Join(sparse, "\n")))
+	}
+	return errors.Join(errs...)
 }
 
 // leftAlone reports an entry that add and commit -a do not touch, as in Git:
@@ -63,24 +81,39 @@ func leftAlone(e *index.Entry) bool { return e.AssumeUnchanged || e.SkipWorktree
 
 // addPath stages one path given on the command line. onlySparse reports a
 // path that matched nothing but skip-worktree entries.
-func addPath(r *repo.Repo, ix *index.Index, arg string) (onlySparse bool, err error) {
+func addPath(r *repo.Repo, ix *index.Index, checker *ignore.Checker, arg string) (onlySparse bool, err error) {
 	rel, err := r.RelPath(arg)
 	if err != nil {
 		return false, err
 	}
-	fi, err := os.Lstat(r.AbsPath(rel))
+	fi, err := r.Lstat(rel)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 		return stageDeletion(ix, rel, arg)
 	case err != nil:
 		return false, err
-	case fi.IsDir():
-		return addDir(r, ix, rel)
+	}
+	if err := checkAddPath(ix, checker, rel, fi.IsDir()); err != nil {
+		return false, err
+	}
+	if fi.IsDir() {
+		return addDir(r, ix, checker, rel)
 	}
 	if e := ix.Get(rel); e != nil && leftAlone(e) {
 		return e.SkipWorktree, nil
 	}
 	return false, addFile(r, ix, rel, fi)
+}
+
+func checkAddPath(ix *index.Index, checker *ignore.Checker, rel string, dir bool) error {
+	if rel == "" || ix.Get(rel) != nil || (dir && ix.HasUnder(rel)) {
+		return nil
+	}
+	ignored, err := checker.Ignored(rel, dir)
+	if err == nil && ignored {
+		return errIgnoredPath
+	}
+	return err
 }
 
 // pathEntries are the index entries at a path or in the folder it names.
@@ -143,30 +176,49 @@ func addFile(r *repo.Repo, ix *index.Index, rel string, fi os.FileInfo) error {
 // the deletion of tracked files that are gone. Symbolic links are added as
 // links, never followed, the same as Git does. It returns true if rel
 // matched nothing but skip-worktree entries.
-func addDir(r *repo.Repo, ix *index.Index, rel string) (bool, error) {
+func addDir(r *repo.Repo, ix *index.Index, checker *ignore.Checker, rel string) (bool, error) {
 	at := entriesAt(ix, rel)
 	if err := forgetDeleted(r, ix, at.open); err != nil {
 		return false, err
 	}
-	files, err := r.ListFiles(rel)
+	files, err := r.ListFilesFiltered(rel, func(dir string) (bool, error) {
+		if ix.HasUnder(dir) {
+			return false, nil
+		}
+		return checker.Ignored(dir, true)
+	})
 	if err != nil {
 		return false, err
 	}
 	added := 0
 	for _, p := range files {
-		if e := ix.Get(p); e != nil && leftAlone(e) {
-			continue
-		}
-		fi, err := os.Lstat(r.AbsPath(p))
+		staged, err := addFromDir(r, ix, checker, p)
 		if err != nil {
 			return false, err
 		}
-		if err := addFile(r, ix, p, fi); err != nil {
-			return false, err
+		if staged {
+			added++
 		}
-		added++
 	}
 	return at.matched+added == 0 && at.sparse > 0, nil
+}
+
+func addFromDir(r *repo.Repo, ix *index.Index, checker *ignore.Checker, rel string) (bool, error) {
+	if e := ix.Get(rel); e != nil && leftAlone(e) {
+		return false, nil
+	}
+	err := checkAddPath(ix, checker, rel, false)
+	switch {
+	case errors.Is(err, errIgnoredPath):
+		return false, nil
+	case err != nil:
+		return false, err
+	}
+	fi, err := r.Lstat(rel)
+	if err != nil {
+		return false, err
+	}
+	return true, addFile(r, ix, rel, fi)
 }
 
 // forgetDeleted removes the entries whose files are no longer on disk. A
