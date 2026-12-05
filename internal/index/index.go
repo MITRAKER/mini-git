@@ -594,6 +594,13 @@ func (ix *Index) Get(path string) *Entry {
 	return nil
 }
 
+// HasUnder reports whether the index tracks a path below the directory.
+func (ix *Index) HasUnder(dir string) bool {
+	prefix := dir + "/"
+	i, _ := ix.find(prefix)
+	return i < len(ix.Entries) && strings.HasPrefix(ix.Entries[i].Path, prefix)
+}
+
 // Set adds or replaces the entry for e.Path, keeping the list sorted. It also
 // drops entries that would clash with the new one: a file "a" cannot be
 // tracked next to files inside a directory "a/".

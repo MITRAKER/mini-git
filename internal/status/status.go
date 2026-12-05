@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/MITRAKER/mini-git/internal/history"
+	"github.com/MITRAKER/mini-git/internal/ignore"
 	"github.com/MITRAKER/mini-git/internal/index"
 	"github.com/MITRAKER/mini-git/internal/object"
 	"github.com/MITRAKER/mini-git/internal/repo"
@@ -272,6 +273,7 @@ func (s changeSet) sorted() []Change {
 type untrackedWalker struct {
 	r       *repo.Repo
 	ix      *index.Index
+	ignore  *ignore.Checker
 	tracked map[string]bool // folders with at least one tracked file inside
 	stack   []string        // folders still to visit
 	found   []string
@@ -282,7 +284,11 @@ type untrackedWalker struct {
 // file, and a folder with no files at all is not reported (Git does not
 // track empty folders).
 func findUntracked(r *repo.Repo, ix *index.Index) ([]string, error) {
-	w := &untrackedWalker{r: r, ix: ix, tracked: trackedDirs(ix), stack: []string{""}}
+	checker, err := ignore.Load(r)
+	if err != nil {
+		return nil, err
+	}
+	w := &untrackedWalker{r: r, ix: ix, ignore: checker, tracked: trackedDirs(ix), stack: []string{""}}
 	for visited := 0; len(w.stack) > 0; visited++ {
 		if visited >= maxDirs {
 			return nil, fmt.Errorf("more than %d folders in the working tree", maxDirs)
@@ -305,25 +311,42 @@ func (w *untrackedWalker) visit(dir string) error {
 	}
 	for _, de := range entries {
 		child := repo.JoinPath(dir, de.Name())
-		switch {
-		case repo.IsGitDirName(de.Name()):
-			continue // .git folders are never content
-		case !de.IsDir():
-			if w.ix.Get(child) == nil && repo.IsFileOrLink(de.Type()) {
-				w.found = append(w.found, child) // special files cannot be added, so Git skips them
-			}
-		case w.tracked[child]:
+		if de.IsDir() && w.tracked[child] {
 			w.stack = append(w.stack, child)
-		case w.ix.Get(child) != nil:
-			// A folder that replaced a tracked file: its name is still in
-			// the index, and Git does not list such a folder (only
-			// `git status -uall` shows the files inside it).
 			continue
-		case hasFiles(w.r, child):
-			w.found = append(w.found, child+"/")
+		}
+		if err := w.addUntracked(child, de); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+func (w *untrackedWalker) addUntracked(path string, de os.DirEntry) error {
+	if w.ix.Get(path) != nil {
+		return nil // including a folder in place of a tracked file
+	}
+	visible, err := visibleEntry(w.ignore, path, de)
+	if err != nil || !visible {
+		return err
+	}
+	if !de.IsDir() {
+		w.found = append(w.found, path)
+		return nil
+	}
+	has, err := hasFiles(w.r, w.ignore, path)
+	if has {
+		w.found = append(w.found, path+"/")
+	}
+	return err
+}
+
+func visibleEntry(checker *ignore.Checker, path string, de os.DirEntry) (bool, error) {
+	if repo.IsGitDirName(de.Name()) || (!de.IsDir() && !repo.IsFileOrLink(de.Type())) {
+		return false, nil
+	}
+	ignored, err := checker.Ignored(path, de.IsDir())
+	return !ignored, err
 }
 
 // trackedDirs returns every folder that holds a tracked file at any depth.
@@ -345,11 +368,11 @@ func trackedDirs(ix *index.Index) map[string]bool {
 // hasFiles reports whether the folder dir holds at least one file at any
 // depth. It stops at the first one. Like Git, it skips folders it cannot
 // read.
-func hasFiles(r *repo.Repo, dir string) bool {
+func hasFiles(r *repo.Repo, checker *ignore.Checker, dir string) (bool, error) {
 	stack := []string{dir}
 	for visited := 0; len(stack) > 0; visited++ {
 		if visited >= maxDirs {
-			return true // too many folders to search: report it rather than hide it
+			return true, nil // too many folders to search: report it rather than hide it
 		}
 		d := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
@@ -358,15 +381,19 @@ func hasFiles(r *repo.Repo, dir string) bool {
 			continue // unreadable: nothing in it can be added either
 		}
 		for _, de := range entries {
+			child := repo.JoinPath(d, de.Name())
+			visible, err := visibleEntry(checker, child, de)
 			switch {
-			case repo.IsGitDirName(de.Name()):
+			case err != nil:
+				return false, err
+			case !visible:
 				continue
 			case de.IsDir():
-				stack = append(stack, repo.JoinPath(d, de.Name()))
-			case repo.IsFileOrLink(de.Type()):
-				return true
+				stack = append(stack, child)
+			default:
+				return true, nil
 			}
 		}
 	}
-	return false
+	return false, nil
 }
