@@ -223,12 +223,23 @@ func (r *Repo) packedRef(ref string) (object.Hash, bool, error) {
 // not exist yet). Holding the ref's lock file while checking and writing makes
 // that safe even when two commands run at the same time.
 func (r *Repo) UpdateRef(ref string, newHash, oldHash object.Hash, oldExists bool) error {
-	if err := CheckRefName(ref); err != nil {
+	lock, err := r.PrepareRefUpdate(ref, newHash, oldHash, oldExists)
+	if err != nil {
 		return err
+	}
+	return lock.Commit()
+}
+
+// PrepareRefUpdate checks and locks a ref update without publishing it. The
+// caller must commit or roll back the returned lock. This lets merge detect
+// competing writers before it touches files in the working tree.
+func (r *Repo) PrepareRefUpdate(ref string, newHash, oldHash object.Hash, oldExists bool) (*lockfile.Lock, error) {
+	if err := CheckRefName(ref); err != nil {
+		return nil, err
 	}
 	lock, err := lockfile.Acquire(filepath.Join(r.GitDir, filepath.FromSlash(ref)))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	cur, exists, err := r.ResolveRef(ref)
 	if err == nil && (exists != oldExists || cur != oldHash) {
@@ -241,9 +252,9 @@ func (r *Repo) UpdateRef(ref string, newHash, oldHash object.Hash, oldExists boo
 		err = lock.Write([]byte(newHash.String() + "\n"))
 	}
 	if err != nil {
-		return errors.Join(err, lock.Rollback())
+		return nil, errors.Join(err, lock.Rollback())
 	}
-	return lock.Commit()
+	return lock, nil
 }
 
 // clearRefSpot removes a folder that has the ref's name but holds nothing

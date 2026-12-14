@@ -37,7 +37,7 @@ type addArgs struct {
 // file: its changes are staged, ignored or not. It also leaves alone the
 // entries marked assume-unchanged or skip-worktree (see leftAlone). A path
 // that matches nothing but skip-worktree entries is reported in the end too.
-func runAdd(args []string) error {
+func runAdd(args []string) (err error) {
 	a, err := parseAddArgs(args)
 	if err != nil {
 		return err
@@ -49,10 +49,11 @@ func runAdd(args []string) error {
 	if err != nil {
 		return err
 	}
-	ix, err := index.Read(r.IndexPath())
+	ix, lock, err := index.ReadLocked(r.IndexPath())
 	if err != nil {
 		return err
 	}
+	defer func() { err = errors.Join(err, lock.Rollback()) }()
 	ad := &adder{r: r, ix: ix}
 	if !a.force {
 		if ad.rules, err = ignore.Load(r, ix); err != nil {
@@ -66,7 +67,7 @@ func runAdd(args []string) error {
 	}
 	ad.printWarnings()
 	status.CheckRacy(r, ix)
-	if err := ix.Write(r.IndexPath()); err != nil {
+	if err := ix.CommitLocked(lock); err != nil {
 		return err
 	}
 	return ad.report()
