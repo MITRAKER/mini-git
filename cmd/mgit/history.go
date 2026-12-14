@@ -143,6 +143,9 @@ func restage(r *repo.Repo, ix *index.Index, e *index.Entry) (gone bool, err erro
 		return false, err
 	case !found:
 		return deleted(r, e)
+	case !repo.IsFileOrLink(fi.Mode()):
+		// The walks skip special files, so say why this one is not added.
+		return false, fmt.Errorf("%s: can only add regular files and symbolic links", e.Path)
 	case e.IntentToAdd || !ix.UpToDate(e, fi):
 		return false, addFile(r, ix, e.Path, fi)
 	}

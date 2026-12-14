@@ -37,3 +37,20 @@ func TestPathWithSpaces(t *testing.T) {
 		}
 	}
 }
+
+func TestUnquote(t *testing.T) {
+	// Unquote reads back what Path writes.
+	for _, name := range []string{"a\"b", `back\slash`, "tab\tx", "bell\a\b\v\f\r\n", "esc\x1b", "é.txt", "\xff\x00"} {
+		if got, err := Unquote(Path(name)); err != nil || got != name {
+			t.Errorf("Unquote(%s) = %q, %v; want %q", Path(name), got, err, name)
+		}
+	}
+	if got, err := Unquote(`"a"b`); err != nil || got != "a" {
+		t.Errorf(`Unquote("a"b) = %q, %v; want "a": Git ignores what follows the quotes`, got, err)
+	}
+	for _, bad := range []string{``, `plain`, `"no end`, `"ends with \`, `"\x"`, `"\4"`, `"\08"`, `"\1"`, `"\12"`} {
+		if got, err := Unquote(bad); err == nil {
+			t.Errorf("Unquote(%s) = %q, want an error", bad, got)
+		}
+	}
+}

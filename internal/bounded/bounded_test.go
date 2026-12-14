@@ -25,7 +25,9 @@ func TestReadFile(t *testing.T) {
 	if data, err := ReadFile(path, 5); err != nil || string(data) != "hello" {
 		t.Errorf("ReadFile = %q, %v", data, err)
 	}
-	if _, err := ReadFile(path, 4); err == nil || !strings.Contains(err.Error(), "larger than 4 bytes") {
+	var tooLarge *TooLargeError
+	if _, err := ReadFile(path, 4); !errors.As(err, &tooLarge) || tooLarge.Limit != 4 ||
+		err.Error() != path+" is larger than 4 bytes" {
 		t.Errorf("too large: %v", err)
 	}
 	if _, err := ReadFile(filepath.Join(t.TempDir(), "missing"), 5); !errors.Is(err, os.ErrNotExist) {

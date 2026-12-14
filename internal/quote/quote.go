@@ -9,6 +9,7 @@
 package quote
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 )
@@ -72,4 +73,56 @@ func PathWithSpaces(name string) string {
 		return q
 	}
 	return `"` + name + `"`
+}
+
+// errBadQuote is Unquote's error, in Git's words.
+var errBadQuote = errors.New("line is badly quoted")
+
+// Unquote reads back a name that Path put in quotes, the way Git reads a
+// quoted path (unquote_c_style): it takes off the quotes and turns each
+// escape back into its byte. As in Git, anything after the closing quote is
+// ignored, and an escape Path never writes is an error.
+func Unquote(quoted string) (string, error) {
+	if !strings.HasPrefix(quoted, `"`) {
+		return "", errBadQuote
+	}
+	var b strings.Builder
+	for i := 1; i < len(quoted); i++ {
+		switch quoted[i] {
+		case '"':
+			return b.String(), nil
+		case '\\':
+			c, n := unescape(quoted[i+1:])
+			if n == 0 {
+				return "", errBadQuote
+			}
+			b.WriteByte(c)
+			i += n
+		default:
+			b.WriteByte(quoted[i])
+		}
+	}
+	return "", errBadQuote // no closing quote
+}
+
+// unescape reads the escape at the start of s, which follows a backslash: a
+// C escape such as "t", or three octal digits, the first one 0 to 3. It
+// returns the byte, and how many bytes of s it took; 0 if s holds no escape.
+func unescape(s string) (c byte, n int) {
+	isOctal := func(i int) bool { return i < len(s) && s[i] >= '0' && s[i] <= '7' }
+	switch {
+	case s == "":
+		return 0, 0
+	case s[0] >= '0' && s[0] <= '3':
+		if !isOctal(1) || !isOctal(2) {
+			return 0, 0
+		}
+		return (s[0]-'0')<<6 | (s[1]-'0')<<3 | (s[2] - '0'), 3
+	}
+	for _, c := range []byte("\a\b\t\n\v\f\r\"\\") {
+		if cEscape(c) == s[0] {
+			return c, 1
+		}
+	}
+	return 0, 0
 }

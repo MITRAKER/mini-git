@@ -9,7 +9,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -208,6 +210,56 @@ func mkdir(t *testing.T, path string) {
 	if err := os.MkdirAll(path, 0o755); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// gitVersion reads the version of the git the tests compare with, once:
+// "git version 2.43.0" is {2, 43}. (Apple's says "git version 2.39.5
+// (Apple Git-154)".)
+var gitVersion = sync.OnceValues(func() ([2]int, error) {
+	out, err := exec.Command("git", "version").Output()
+	if err != nil {
+		return [2]int{}, err
+	}
+	fields := strings.Fields(string(out))
+	if len(fields) < 3 {
+		return [2]int{}, fmt.Errorf("cannot read the version of git in %q", out)
+	}
+	return parseVersion(fields[2])
+})
+
+// parseVersion reads the first two numbers of a version: "2.43.0" is
+// {2, 43}.
+func parseVersion(s string) ([2]int, error) {
+	var v [2]int
+	parts := strings.SplitN(s, ".", 3)
+	if len(parts) < 2 {
+		return v, fmt.Errorf("cannot read the version %q", s)
+	}
+	for i := range v {
+		n, err := strconv.Atoi(parts[i])
+		if err != nil {
+			return v, fmt.Errorf("cannot read the version %q: %w", s, err)
+		}
+		v[i] = n
+	}
+	return v, nil
+}
+
+// gitAtLeast reports whether the git the tests compare with is version
+// oldest ("2.45") or newer. Git changes now and then; mgit follows the newest
+// Git (lesson 7.11), so a test of something that changed compares with git
+// only when it is new enough.
+func gitAtLeast(t *testing.T, oldest string) bool {
+	t.Helper()
+	have, err := gitVersion()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := parseVersion(oldest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return have[0] > want[0] || (have[0] == want[0] && have[1] >= want[1])
 }
 
 func newRepo(t *testing.T) string {

@@ -4,21 +4,21 @@
 //	HEAD (last commit)  <->  index (staging area)  <->  working tree (disk)
 //	   "Changes to be committed"   "Changes not staged for commit"
 //
-// plus the files on disk that the index does not know about ("untracked").
+// plus the files on disk that the index does not know about ("untracked"),
+// and, if you ask, the ones that the ignore rules hide ("ignored").
 package status
 
 import (
 	"fmt"
 	"os"
-	"path"
 	"sort"
-	"strings"
 
 	"github.com/MITRAKER/mini-git/internal/history"
 	"github.com/MITRAKER/mini-git/internal/ignore"
 	"github.com/MITRAKER/mini-git/internal/index"
 	"github.com/MITRAKER/mini-git/internal/object"
 	"github.com/MITRAKER/mini-git/internal/repo"
+	"github.com/MITRAKER/mini-git/internal/untracked"
 )
 
 // Status codes, the same letters `git status --short` prints.
@@ -30,10 +30,6 @@ const (
 	TypeChanged byte = 'T' // a file became a symbolic link, or the other way round
 )
 
-// maxDirs bounds how many folders one status visits (coding standard,
-// rule 2).
-const maxDirs = 1 << 20
-
 // Change is one tracked path that differs somewhere.
 type Change struct {
 	Path     string
@@ -41,15 +37,38 @@ type Change struct {
 	Unstaged byte // index vs working tree
 }
 
+// UntrackedMode says which untracked files status lists (git status
+// -u<mode>).
+type UntrackedMode uint8
+
+// The untracked modes.
+const (
+	// NormalUntracked lists a folder that holds no tracked file once, as
+	// "folder/" (-unormal, the default).
+	NormalUntracked UntrackedMode = iota
+	// AllUntracked lists every untracked file (-uall).
+	AllUntracked
+	// NoUntracked lists no untracked file, and no ignored one either (-uno).
+	NoUntracked
+)
+
+// Options choose which files status lists besides the tracked ones.
+type Options struct {
+	Untracked UntrackedMode
+	Ignored   untracked.IgnoredMode // git status --ignored[=<mode>]
+}
+
 // Result is everything status reports.
 type Result struct {
 	Head      repo.Head
 	Changes   []Change // sorted by path
 	Untracked []string // sorted; whole untracked folders end in "/"
+	Ignored   []string // sorted; whole ignored folders end in "/"
+	Warnings  []string // the ignore files and folders that could not be read
 }
 
 // Compute builds the status of a repository.
-func Compute(r *repo.Repo, ix *index.Index) (*Result, error) {
+func Compute(r *repo.Repo, ix *index.Index, opts Options) (*Result, error) {
 	head, err := r.Head()
 	if err != nil {
 		return nil, err
@@ -62,11 +81,35 @@ func Compute(r *repo.Repo, ix *index.Index) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	untracked, err := findUntracked(r, ix)
+	res := &Result{Head: head, Changes: changes}
+	if opts.Untracked == NoUntracked {
+		return res, nil // like Git, which does not even read the ignore rules then
+	}
+	others, err := listOthers(r, ix, opts)
 	if err != nil {
 		return nil, err
 	}
-	return &Result{Head: head, Changes: changes, Untracked: untracked}, nil
+	res.Untracked, res.Ignored, res.Warnings = others.Untracked, others.Ignored, others.Warnings
+	return res, nil
+}
+
+// listOthers lists the files that the index does not track, following the
+// ignore rules (see package untracked).
+func listOthers(r *repo.Repo, ix *index.Index, opts Options) (*untracked.Result, error) {
+	rules, err := ignore.Load(r, ix)
+	if err != nil {
+		return nil, err
+	}
+	others, err := untracked.List(r, ix, "", untracked.Options{
+		Folders: opts.Untracked == NormalUntracked,
+		Ignored: opts.Ignored,
+		Rules:   rules,
+	})
+	if err != nil {
+		return nil, err
+	}
+	others.Warnings = append(rules.Warnings(), others.Warnings...)
+	return others, nil
 }
 
 // diff compares the snapshots: HEAD with the index, and the index with the
@@ -266,134 +309,4 @@ func (s changeSet) sorted() []Change {
 		out = append(out, *s[p])
 	}
 	return out
-}
-
-// untrackedWalker visits, with an explicit stack instead of recursion
-// (coding standard, rule 1), the folders that hold tracked files.
-type untrackedWalker struct {
-	r       *repo.Repo
-	ix      *index.Index
-	ignore  *ignore.Checker
-	tracked map[string]bool // folders with at least one tracked file inside
-	stack   []string        // folders still to visit
-	found   []string
-}
-
-// findUntracked lists files the index does not track. Like Git, a folder that
-// holds no tracked files is reported once as "folder/" instead of file by
-// file, and a folder with no files at all is not reported (Git does not
-// track empty folders).
-func findUntracked(r *repo.Repo, ix *index.Index) ([]string, error) {
-	checker, err := ignore.Load(r)
-	if err != nil {
-		return nil, err
-	}
-	w := &untrackedWalker{r: r, ix: ix, ignore: checker, tracked: trackedDirs(ix), stack: []string{""}}
-	for visited := 0; len(w.stack) > 0; visited++ {
-		if visited >= maxDirs {
-			return nil, fmt.Errorf("more than %d folders in the working tree", maxDirs)
-		}
-		dir := w.stack[len(w.stack)-1]
-		w.stack = w.stack[:len(w.stack)-1]
-		if err := w.visit(dir); err != nil {
-			return nil, err
-		}
-	}
-	sort.Strings(w.found)
-	return w.found, nil
-}
-
-// visit looks at what one folder holds.
-func (w *untrackedWalker) visit(dir string) error {
-	entries, err := os.ReadDir(w.r.AbsPath(dir))
-	if err != nil {
-		return err
-	}
-	for _, de := range entries {
-		child := repo.JoinPath(dir, de.Name())
-		if de.IsDir() && w.tracked[child] {
-			w.stack = append(w.stack, child)
-			continue
-		}
-		if err := w.addUntracked(child, de); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (w *untrackedWalker) addUntracked(path string, de os.DirEntry) error {
-	if w.ix.Get(path) != nil {
-		return nil // including a folder in place of a tracked file
-	}
-	visible, err := visibleEntry(w.ignore, path, de)
-	if err != nil || !visible {
-		return err
-	}
-	if !de.IsDir() {
-		w.found = append(w.found, path)
-		return nil
-	}
-	has, err := hasFiles(w.r, w.ignore, path)
-	if has {
-		w.found = append(w.found, path+"/")
-	}
-	return err
-}
-
-func visibleEntry(checker *ignore.Checker, path string, de os.DirEntry) (bool, error) {
-	if repo.IsGitDirName(de.Name()) || (!de.IsDir() && !repo.IsFileOrLink(de.Type())) {
-		return false, nil
-	}
-	ignored, err := checker.Ignored(path, de.IsDir())
-	return !ignored, err
-}
-
-// trackedDirs returns every folder that holds a tracked file at any depth.
-func trackedDirs(ix *index.Index) map[string]bool {
-	dirs := map[string]bool{}
-	for _, e := range ix.Entries {
-		d := e.Path
-		for range strings.Count(e.Path, "/") {
-			d = path.Dir(d)
-			if dirs[d] {
-				break // its parents are recorded already
-			}
-			dirs[d] = true
-		}
-	}
-	return dirs
-}
-
-// hasFiles reports whether the folder dir holds at least one file at any
-// depth. It stops at the first one. Like Git, it skips folders it cannot
-// read.
-func hasFiles(r *repo.Repo, checker *ignore.Checker, dir string) (bool, error) {
-	stack := []string{dir}
-	for visited := 0; len(stack) > 0; visited++ {
-		if visited >= maxDirs {
-			return true, nil // too many folders to search: report it rather than hide it
-		}
-		d := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		entries, err := os.ReadDir(r.AbsPath(d))
-		if err != nil {
-			continue // unreadable: nothing in it can be added either
-		}
-		for _, de := range entries {
-			child := repo.JoinPath(d, de.Name())
-			visible, err := visibleEntry(checker, child, de)
-			switch {
-			case err != nil:
-				return false, err
-			case !visible:
-				continue
-			case de.IsDir():
-				stack = append(stack, child)
-			default:
-				return true, nil
-			}
-		}
-	}
-	return false, nil
 }

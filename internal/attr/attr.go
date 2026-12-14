@@ -264,13 +264,21 @@ func Load(r *repo.Repo, ix *index.Index) (*Checker, error) {
 	if err != nil {
 		return nil, err
 	}
+	ignoreCase, err := cfg.Bool("core.ignorecase", false)
+	if err != nil {
+		return nil, err
+	}
 	c := &Checker{
 		r: r, ix: ix, macros: map[string]bool{}, folders: map[string][]rule{},
-		ignoreCase: isTrue(cfg, "core.ignorecase"),
+		ignoreCase: ignoreCase,
 		autocrlf:   isTrue(cfg, "core.autocrlf"),
 	}
+	files, err := c.globalFiles(cfg)
+	if err != nil {
+		return nil, err
+	}
 	var lines []line
-	for _, f := range c.globalFiles(cfg) {
+	for _, f := range files {
 		var data []byte
 		if data, err = readFile(f); err != nil {
 			return nil, err
@@ -286,8 +294,9 @@ func Load(r *repo.Repo, ix *index.Index) (*Checker, error) {
 	return c, nil
 }
 
-// isTrue reports whether the config key is set to anything but false. A
-// key set with no value is true; mgit errs on the side of true.
+// isTrue reports whether the config key is set to anything but false. It
+// reads core.autocrlf, which is a boolean or "input": a key set with no
+// value, or to a word mgit does not know, is true.
 func isTrue(cfg *config.Config, key string) bool {
 	v, found := cfg.Get(key)
 	if !found {
@@ -302,38 +311,23 @@ func isTrue(cfg *config.Config, key string) bool {
 
 // globalFiles lists the attribute files outside the working tree that
 // apply to every path.
-func (c *Checker) globalFiles(cfg *config.Config) []string {
+func (c *Checker) globalFiles(cfg *config.Config) ([]string, error) {
 	var files []string
 	if os.Getenv("GIT_ATTR_NOSYSTEM") == "" {
 		files = append(files, "/etc/gitattributes")
 	}
-	if own := personalFile(cfg); own != "" {
-		files = append(files, own)
-	}
-	return append(files, filepath.Join(c.r.GitDir, "info", "attributes"))
-}
-
-// personalFile returns your own attribute file: core.attributesFile, or
-// $XDG_CONFIG_HOME/git/attributes (~/.config/git/attributes by default).
-func personalFile(cfg *config.Config) string {
-	home, err := os.UserHomeDir()
+	// Your own file: core.attributesFile, or $XDG_CONFIG_HOME/git/attributes
+	// (~/.config/git/attributes by default). Like Git, which runs at the top
+	// of the working tree, mgit takes a relative path from there; an empty
+	// core.attributesFile means no file at all.
+	own, err := cfg.UserFile("core.attributesfile", "attributes", c.r.WorkTree)
 	if err != nil {
-		home = ""
+		return nil, err
 	}
-	if f := cfg.Value("core.attributesfile"); f != "" {
-		if rest, ok := strings.CutPrefix(f, "~/"); ok && home != "" {
-			return filepath.Join(home, rest)
-		}
-		return f
+	if own != "" {
+		files = append(files, config.InFolder(c.r.WorkTree, own))
 	}
-	xdg := os.Getenv("XDG_CONFIG_HOME")
-	if xdg == "" && home != "" {
-		xdg = filepath.Join(home, ".config")
-	}
-	if xdg == "" {
-		return ""
-	}
-	return filepath.Join(xdg, "git", "attributes")
+	return append(files, filepath.Join(c.r.GitDir, "info", "attributes")), nil
 }
 
 // readFile reads an attribute file outside the working tree. A file that

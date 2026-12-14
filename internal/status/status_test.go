@@ -11,10 +11,18 @@ import (
 	"github.com/MITRAKER/mini-git/internal/index"
 	"github.com/MITRAKER/mini-git/internal/object"
 	"github.com/MITRAKER/mini-git/internal/repo"
+	"github.com/MITRAKER/mini-git/internal/untracked"
 )
 
+// newRepo makes a repository whose config, and ignore rules, come only
+// from the files the test writes.
 func newRepo(t *testing.T) *repo.Repo {
 	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg"))
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(home, "gitconfig"))
 	r, _, err := repo.Init(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -53,19 +61,6 @@ func stage(t *testing.T, r *repo.Repo, ix *index.Index, rel string) {
 	}
 }
 
-func TestTrackedDirs(t *testing.T) {
-	ix := &index.Index{}
-	for _, p := range []string{"top.txt", "a/b/c.txt", "a/d.txt"} {
-		if err := ix.Set(&index.Entry{Path: p}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	dirs := trackedDirs(ix)
-	if len(dirs) != 2 || !dirs["a"] || !dirs["a/b"] {
-		t.Errorf("trackedDirs = %v, want a and a/b", dirs)
-	}
-}
-
 func TestComputeInANewRepository(t *testing.T) {
 	r := newRepo(t)
 	ix := &index.Index{}
@@ -82,7 +77,7 @@ func TestComputeInANewRepository(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	res, err := Compute(r, ix)
+	res, err := Compute(r, ix, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,6 +97,70 @@ func TestComputeInANewRepository(t *testing.T) {
 	}
 }
 
+// Compute hands the modes and the ignore rules to the walk, which package
+// untracked tests in full.
+func TestComputeOptions(t *testing.T) {
+	r := newRepo(t)
+	ix := &index.Index{}
+	writeFile(t, r, ".gitignore", "*.o\n")
+	writeFile(t, r, "a.o", "")
+	writeFile(t, r, "dir/b.c", "")
+	writeFile(t, r, "dir/c.o", "")
+	for _, c := range []struct {
+		opts               Options
+		untracked, ignored string
+	}{
+		{Options{}, ".gitignore dir/", ""},
+		{Options{Ignored: untracked.ShowIgnored}, ".gitignore dir/", "a.o dir/c.o"},
+		{Options{Untracked: AllUntracked}, ".gitignore dir/b.c", ""},
+		{Options{Untracked: NoUntracked, Ignored: untracked.ShowIgnored}, "", ""},
+	} {
+		res, err := Compute(r, ix, c.opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(res.Untracked, " "); got != c.untracked {
+			t.Errorf("%+v: untracked %q, want %q", c.opts, got, c.untracked)
+		}
+		if got := strings.Join(res.Ignored, " "); got != c.ignored {
+			t.Errorf("%+v: ignored %q, want %q", c.opts, got, c.ignored)
+		}
+	}
+}
+
+// An ignore file that cannot be read is a warning; one that is not a file
+// at all is an error, but only when status needs the rules.
+func TestComputeReadsTheIgnoreFiles(t *testing.T) {
+	r := newRepo(t)
+	writeFile(t, r, "real", "*.x\n")
+	writeFile(t, r, "link/a.x", "")
+	if err := os.Symlink("../real", r.AbsPath("link/.gitignore")); err != nil {
+		t.Skip("no symbolic links here:", err)
+	}
+	res, err := Compute(r, &index.Index{}, Options{Untracked: AllUntracked})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "unable to access 'link/.gitignore': too many levels of symbolic links"
+	if len(res.Warnings) != 1 || res.Warnings[0] != want {
+		t.Errorf("warnings = %q, want [%q]", res.Warnings, want)
+	}
+	if got := strings.Join(res.Untracked, " "); got != "link/.gitignore link/a.x real" {
+		t.Errorf("untracked = %q", got)
+	}
+
+	config := "[core]\n\texcludesFile = " + r.WorkTree + "\n"
+	if err := os.WriteFile(os.Getenv("GIT_CONFIG_GLOBAL"), []byte(config), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Compute(r, &index.Index{}, Options{}); err == nil {
+		t.Error("a folder as core.excludesFile is no error")
+	}
+	if _, err := Compute(r, &index.Index{}, Options{Untracked: NoUntracked}); err != nil {
+		t.Errorf("-uno read the ignore files: %v", err)
+	}
+}
+
 func TestDeletedAndSwappedPaths(t *testing.T) {
 	r := newRepo(t)
 	ix := &index.Index{}
@@ -117,7 +176,7 @@ func TestDeletedAndSwappedPaths(t *testing.T) {
 	writeFile(t, r, "was-file/now-inside.txt", "a folder where a file was\n")
 	writeFile(t, r, "was-folder", "a file where a folder was\n")
 
-	res, err := Compute(r, ix)
+	res, err := Compute(r, ix, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}

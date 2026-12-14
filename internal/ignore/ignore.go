@@ -1,168 +1,225 @@
-// Package ignore applies Git's worktree exclusion rules to untracked paths.
+// Package ignore decides which files Git ignores. An ignored file is one
+// that `status` does not list as untracked and that `add` does not add
+// unless you force it (add -f). A file that is already tracked is never
+// ignored: the rules are only for the files Git does not know yet.
+//
+// The rules are patterns, one per line, in three kinds of files:
+//
+//   - .gitignore in any folder of the working tree: its patterns are about
+//     the paths inside that folder, and they are committed with it;
+//   - .git/info/exclude: your own patterns for this repository only, never
+//     committed;
+//   - your own ignore file for all your repositories: core.excludesFile, or
+//     ~/.config/git/ignore when that is not set.
+//
+// A line holds one pattern (see Pattern for the details):
+//
+//	*.log         every .log file, in any folder
+//	!keep.log     ... but not keep.log: "!" takes a match back
+//	/build        build at the top only: a "/" ties the pattern to the folder
+//	docs/*.html   a pattern with a "/" in it matches the whole path
+//	tmp/          a pattern ending in "/" matches folders only
+//	**/cache      cache in any folder: "**" is any number of folders
+//
+// An ignored folder hides everything inside it: Git does not even look
+// inside, so a "!" pattern cannot take back a file in an ignored folder,
+// and the folder's own .gitignore is never read. Rules.Match tells, for
+// one path, which pattern decides.
 package ignore
 
 import (
-	"errors"
-	"os"
-	"path/filepath"
 	"strings"
 
-	"github.com/MITRAKER/mini-git/internal/bounded"
-	"github.com/MITRAKER/mini-git/internal/config"
-	"github.com/MITRAKER/mini-git/internal/repo"
+	"github.com/MITRAKER/mini-git/internal/wildmatch"
 )
 
-const maxIgnoreFile = 100 << 20 // Git's limit for an ignore file
+// Pattern is one line of an ignore file.
+//
+// A pattern with no "/" in it (apart from one at its end) is about the
+// last part of a path, in any folder below its file: "*.log" matches
+// "a.log" and "src/b.log". Any other "/" ties the pattern to the folder of
+// its file: "/build" and "doc/*.html" match from there, and their "*",
+// "?" and "[...]" never match a "/" (only "**" does). The wildcards are
+// Git's (see package wildmatch).
+type Pattern struct {
+	Source string // the file it comes from, named as Git names it (see Rules.Match)
+	Line   int    // its line number in that file, from 1
+	// Text is the pattern as written, without the "!" at its start and
+	// the "/" at its end, which Negated and DirOnly stand for.
+	Text    string
+	Negated bool // a path it matches is not ignored after all ("!" at the start)
+	DirOnly bool // it matches folders only ("/" at the end)
 
-// Checker caches ignore rules and directory decisions for one command.
-type Checker struct {
-	r           *repo.Repo
-	ignoreCase  bool
-	global      []rule
-	folders     map[string][]rule
-	ignoredDirs map[string]bool
+	base     string // the folder of its .gitignore: "" for the top, otherwise "a/b/"
+	basename bool   // no "/" in Text: it matches the last part of a path
+	endsWith bool   // Text is a "*" and then plain characters: the last part of a path ends with them
+	literal  int    // how many characters at the start of Text are plain (no wildcard, no "\")
 }
 
-// Load reads global and repository exclusions. Per-directory .gitignore
-// files are loaded as needed in order from the root to the path's parent.
-func Load(r *repo.Repo) (*Checker, error) {
-	cfg, err := config.Load(r.GitDir)
-	if err != nil {
-		return nil, err
+// String returns the pattern the way it is written in its file, as
+// `check-ignore -v` shows it (without the spaces at its end that Git
+// trims).
+func (p *Pattern) String() string {
+	s := p.Text
+	if p.Negated {
+		s = "!" + s
 	}
-	c := &Checker{r: r, folders: map[string][]rule{}, ignoredDirs: map[string]bool{}}
-	switch strings.ToLower(cfg.Value("core.ignorecase")) {
-	case "true", "yes", "on", "1":
-		c.ignoreCase = true
+	if p.DirOnly {
+		s += "/"
 	}
-	for _, file := range []string{personalFile(cfg), filepath.Join(r.GitDir, "info", "exclude")} {
-		rules, err := c.read(file)
-		if err != nil {
-			return nil, err
+	return s
+}
+
+// utf8BOM is the byte order mark that some editors put at the start of a
+// text file. Git skips it.
+const utf8BOM = "\xef\xbb\xbf"
+
+// parse reads the patterns of an ignore file, the way Git's
+// add_patterns_from_buffer does. A blank line and a line starting with "#"
+// hold no pattern (write "\#" for a pattern that starts with "#"). A "\r"
+// at the end of a line goes (a file saved with Windows line ends), and so
+// do the spaces at the end of a pattern, unless a "\" escapes one: "a\ "
+// is "a" and a space. The patterns are about the paths in the folder base
+// ("" for the top, otherwise "a/b/"), and source is the file's name.
+func parse(data []byte, source, base string) []Pattern {
+	var patterns []Pattern
+	for i, line := range strings.Split(strings.TrimPrefix(string(data), utf8BOM), "\n") {
+		if line == "" || line[0] == '#' {
+			continue
 		}
-		c.global = append(c.global, rules...)
+		line = strings.TrimSuffix(line, "\r")
+		if nul := strings.IndexByte(line, 0); nul >= 0 {
+			line = line[:nul] // Git reads each line as a C string, which a NUL ends
+		}
+		patterns = append(patterns, newPattern(trimTrailingSpaces(line), source, base, i+1))
 	}
-	return c, nil
+	return patterns
 }
 
-func personalFile(cfg *config.Config) string {
-	if filename, configured := cfg.Get("core.excludesfile"); configured {
-		if name, ok := strings.CutPrefix(filename, "~/"); ok {
-			if home, err := os.UserHomeDir(); err == nil {
-				return filepath.Join(home, filepath.FromSlash(name))
+// trimTrailingSpaces drops the spaces at the end of a pattern, but not one
+// that a "\" escapes (Git's trim_trailing_spaces). Tabs stay.
+func trimTrailingSpaces(s string) string {
+	firstSpace := -1 // where the spaces at the end start, if s ends with spaces
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case ' ':
+			if firstSpace < 0 {
+				firstSpace = i
 			}
-			return ""
+			continue
+		case '\\':
+			i++ // the escaped character is never trimmed
+			if i == len(s) {
+				return s // a "\" at the very end: Git keeps everything
+			}
 		}
-		return filename
+		firstSpace = -1
 	}
-	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
-		return filepath.Join(xdg, "git", "ignore")
+	if firstSpace >= 0 {
+		return s[:firstSpace]
 	}
-	if home, err := os.UserHomeDir(); err == nil {
-		return filepath.Join(home, ".config", "git", "ignore")
-	}
-	return ""
+	return s
 }
 
-func (c *Checker) read(filename string) ([]rule, error) {
-	if filename == "" {
-		return nil, nil
+// newPattern reads one pattern (Git's parse_path_pattern).
+func newPattern(text, source, base string, line int) Pattern {
+	p := Pattern{Source: source, Line: line, base: base}
+	if strings.HasPrefix(text, "!") {
+		p.Negated, text = true, text[1:]
 	}
-	fi, err := os.Stat(filename)
+	// Git looks for wildcards before it takes the "/" off the end.
+	p.literal = wildmatch.PlainPrefix(text)
+	p.endsWith = strings.HasPrefix(text, "*") && wildmatch.PlainPrefix(text[1:]) == len(text)-1
+	if strings.HasSuffix(text, "/") {
+		p.DirOnly, text = true, text[:len(text)-1]
+	}
+	p.literal = min(p.literal, len(text))
+	p.basename = !strings.Contains(text, "/")
+	p.Text = text
+	return p
+}
+
+// matches reports whether the pattern matches path, a repository path
+// whose last part is name. fold ignores the case of letters
+// (core.ignoreCase). The caller has looked at DirOnly already.
+func (p *Pattern) matches(path, name string, fold bool) (bool, error) {
+	if p.basename {
+		return p.matchName(name, fold)
+	}
+	return p.matchPath(path, fold)
+}
+
+// matchName matches a pattern with no "/" against the last part of a path
+// (Git's match_basename). Like Git, it compares a pattern with no wildcard,
+// or "*" and plain characters, without the wildcard matcher.
+func (p *Pattern) matchName(name string, fold bool) (bool, error) {
 	switch {
-	case errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission):
-		return nil, nil
-	case err != nil:
-		return nil, err
-	case !fi.Mode().IsRegular():
-		return nil, nil
+	case p.literal == len(p.Text):
+		return equal(p.Text, name, fold), nil
+	case p.endsWith:
+		tail := p.Text[1:]
+		return len(tail) <= len(name) && equal(tail, name[len(name)-len(tail):], fold), nil
 	}
-	data, err := bounded.ReadFile(filename, maxIgnoreFile)
-	if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	return parseRules(string(data), c.ignoreCase), nil
+	return wildmatch.Match(p.Text, name, caseFlag(fold))
 }
 
-func (c *Checker) folderRules(dir string) ([]rule, error) {
-	if rules, loaded := c.folders[dir]; loaded {
-		return rules, nil
+// matchPath matches a pattern with a "/" against the whole path, from the
+// folder of the pattern's file (Git's match_pathname). Like Git, it first
+// compares the plain characters at the start of the pattern, and gives
+// only the rest to the wildcard matcher, with the last plain character
+// still in front. The wildcard matcher needs that character to see that
+// the "**" of "foo**/bar" does not start a folder name: without it, Git
+// before 2.52 matched "foo**/bar" with "foobar", as "**/bar" alone means
+// "bar in any folder".
+func (p *Pattern) matchPath(path string, fold bool) (bool, error) {
+	pattern, literal := p.Text, p.literal
+	if strings.HasPrefix(pattern, "/") {
+		pattern, literal = pattern[1:], literal-1
 	}
-	file := repo.JoinPath(dir, ".gitignore")
-	fi, err := c.r.Lstat(file)
-	switch {
-	case errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission):
-		c.folders[dir] = nil
-		return nil, nil
-	case err != nil:
-		return nil, err
-	case !fi.Mode().IsRegular():
-		c.folders[dir] = nil // Git does not follow worktree .gitignore symlinks
-		return nil, nil
-	}
-	rules, err := c.read(c.r.AbsPath(file))
-	if err == nil {
-		c.folders[dir] = rules
-	}
-	return rules, err
-}
-
-// Ignored reports whether the path is excluded. A directory excluded by its
-// parent's rules cannot be reopened by a rule for one of its children.
-// Callers still check the index because ignore rules never untrack files.
-func (c *Checker) Ignored(name string, isDir bool) (bool, error) {
-	parts := strings.Split(name, "/")
-	dir := ""
-	for i, part := range parts {
-		child := repo.JoinPath(dir, part)
-		directory := isDir || i < len(parts)-1
-		ignored, known := c.ignoredDirs[child]
-		if !directory || !known {
-			var err error
-			ignored, err = c.match(parts[:i+1], directory)
-			if err != nil {
-				return false, err
-			}
-			if directory {
-				c.ignoredDirs[child] = ignored
-			}
+	name := path
+	if base := strings.TrimSuffix(p.base, "/"); base != "" {
+		if len(path) <= len(base) || path[len(base)] != '/' || !equal(path[:len(base)], base, fold) {
+			return false, nil
 		}
-		if ignored {
+		name = path[len(base)+1:]
+	}
+	if literal > 0 {
+		if literal > len(name) || !equal(pattern[:literal], name[:literal], fold) {
+			return false, nil
+		}
+		if literal == len(pattern) && literal == len(name) {
 			return true, nil
 		}
-		dir = child
+		pattern, name = pattern[literal-1:], name[literal-1:]
 	}
-	return false, nil
+	return wildmatch.Match(pattern, name, wildmatch.Pathname|caseFlag(fold))
 }
 
-func (c *Checker) match(parts []string, dir bool) (bool, error) {
-	base, parent := parts[len(parts)-1], ""
-	ignored := decide(c.global, strings.Join(parts, "/"), base, dir, false)
-	for i, part := range parts {
-		rules, err := c.folderRules(parent)
-		if err != nil {
-			return false, err
-		}
-		if len(rules) != 0 {
-			ignored = decide(rules, strings.Join(parts[i:], "/"), base, dir, ignored)
-		}
-		parent = repo.JoinPath(parent, part)
+// caseFlag returns the wildmatch flag for fold.
+func caseFlag(fold bool) wildmatch.Flags {
+	if fold {
+		return wildmatch.CaseFold
 	}
-	return ignored, nil
+	return 0
 }
 
-func decide(rules []rule, rel, base string, dir, ignored bool) bool {
-	for _, r := range rules {
-		name := base
-		if r.anchored {
-			name = rel
-		}
-		if (!r.onlyDir || dir) && r.pattern.MatchString(name) {
-			ignored = !r.negated
+// equal compares two strings, ignoring the case of the letters A to Z if
+// fold is true (Git's fspathncmp: other characters are compared as bytes).
+func equal(a, b string, fold bool) bool {
+	if !fold || len(a) != len(b) {
+		return a == b
+	}
+	for i := range len(a) {
+		if lower(a[i]) != lower(b[i]) {
+			return false
 		}
 	}
-	return ignored
+	return true
+}
+
+func lower(c byte) byte {
+	if c >= 'A' && c <= 'Z' {
+		return c + 'a' - 'A'
+	}
+	return c
 }
