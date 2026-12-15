@@ -19,6 +19,9 @@ suite uses that to check every result against Git itself.
 > **Learning?** Start with [LEARNING.md](LEARNING.md): one lesson per step,
 > explaining how and why each part was built, with exercises.
 
+> **Why it's built this way:** [the story behind the build](#the-story-behind-the-build)
+> covers the thinking, the tools I chose and the ones I passed on, and what I learned.
+
 ## Status
 
 | Step | Commands | State |
@@ -141,3 +144,84 @@ The end-to-end tests need `git` installed. See [CONTRIBUTING.md](CONTRIBUTING.md
 for the workflow, [SECURITY.md](SECURITY.md) to report a vulnerability, and
 [CHANGELOG.md](CHANGELOG.md) for what changed. mini-git is released under the
 [MIT License](LICENSE).
+
+## The story behind the build
+
+### Why I built it
+
+I used Git every day as a list of commands, and when something went wrong I
+was guessing. Underneath, Git is two simple ideas: a key-value store where the
+key is the hash of the value, and a few small files that point at objects. I
+built mgit to replace guessing with understanding, from the object store up
+to diff and merge.
+
+### How I thought about it
+
+**The one decision everything rests on: the same on-disk format as Git.** I
+could have invented a simpler format. Writing exactly what Git writes costs
+more care (binary formats, exact byte layouts), but it buys something better:
+the real `git` becomes the answer key. The end-to-end tests run mgit and Git
+on the same repositories and compare everything, down to identical commit
+hashes. When mgit and Git disagree, Git is right, unless I decided otherwise
+on purpose and wrote down why.
+
+I built it bottom to top, the way Git itself is layered: objects, then the
+index and `status`, then commits and history, then a pause to put the
+engineering standards in place, then branches and checkout, diff, ignore
+rules, tags and merge. Each step has a lesson in [LEARNING.md](LEARNING.md).
+
+### The tools I chose, and the ones I didn't
+
+| Need | I chose | I passed on | Why |
+|---|---|---|---|
+| Language | Go, standard library only | Third-party modules | Every dependency is code you run without having read it. mgit has none outside Go's standard library, so there is nothing to audit but my own code |
+| Correctness | Differential testing against real Git ("twins": the same repository built twice, one command run by each tool) | Writing expected outputs by hand | Hand-written expectations encode my own misunderstandings. Git's output can't |
+| Writing files | Temp file plus atomic rename, and Git's `<file>.lock` protocol | Writing in place | A crash halfway through must never leave a broken object with a valid-looking name |
+| Diff | Myers' algorithm, plus Git's heuristics around it (sliding, indent heuristic, cost limits) | | To print byte-for-byte the patches Git prints, I had to do what Git's xdiff does, not just something correct |
+| Code standard | NASA/JPL "Power of Ten", in Go: no recursion, a fixed limit on every loop and every read, every error checked ([docs/CODING_STANDARD.md](docs/CODING_STANDARD.md)) | Style guides alone | A repository is untrusted input. A bounded read stops a zlib bomb; no recursion stops a loop of symbolic refs from hanging |
+| CI | About 40 linters with zero warnings, the race detector on Linux and macOS, an 80% coverage floor, govulncheck, CodeQL, OpenSSF Scorecard, six-platform cross-compile | | Each tool catches a different kind of mistake, and all of them run on every pull request |
+
+### Trade-offs I accepted
+
+- **mgit differs from Git on purpose in a few places**, and each one is a
+  decision with a test. It keeps no reflog. It refuses to delete a branch
+  that HEAD points to through a link, where Git leaves HEAD dangling. It
+  refuses a checkout that would silently drop staged work, where Git deletes
+  it. It finds every problem before changing any file, where Git can stop
+  halfway.
+- **No packed objects, no network.** mgit reads Git's pack indexes so its
+  short hashes match Git's, but it says so and stops when an object is only
+  in a pack, and it has no fetch or push. Leaving those out keeps the core
+  ideas readable.
+
+### What I learned
+
+- **Strict rules find real bugs.** Turning on the checks in lesson 4 found
+  six bugs in code that already passed its tests, including a zlib bomb, lost
+  output reported as success, the wrong exit status for usage errors (Git
+  uses 129 and scripts rely on it) and a malformed tree that `hash-object`
+  would happily store.
+- **Fuzzers and random tests see what I don't.** The diff engine is compared
+  with `git diff --no-index` on thousands of generated texts, each generator
+  aimed at a rare path, and a fuzzer found a bug there. Then a review by
+  reviewers who hadn't written the code read Git's source part by part and found
+  fifteen more problems.
+- **Edge cases are the job.** A folder that becomes a file, a link where a
+  folder was, a branch in another worktree: Git handles each one, so mgit has
+  to decide what to do about each one too.
+
+### Skills this project shows
+
+**Hard skills:** Go, file formats and binary parsing (objects, trees, the
+index, packed refs), content-addressable storage, SHA-1 and zlib, crash-safe
+file updates, the Myers diff algorithm, wildcard matching as Git does it,
+differential and fuzz testing, CI/CD with GitHub Actions, golangci-lint,
+govulncheck, CodeQL, OpenSSF Scorecard, and automated multi-platform releases.
+
+**Soft skills:** curiosity that goes below the surface of a daily tool,
+patience with edge cases, documenting every deliberate difference instead of
+hiding it, and teaching: LEARNING.md is written so a reader could rebuild
+each step.
+
+I built this with Claude Code as a pair programmer. I set the direction, made
+the design calls, reviewed every change and held it to the checks above.
